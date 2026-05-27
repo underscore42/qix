@@ -230,6 +230,7 @@ void draw_hud(void);
 void update_hud(void);
 void title_screen(void);
 void start_game(void);
+void start_level(void);
 void update_player(void);
 void update_bullets(void);
 void update_enemies(void);
@@ -335,7 +336,8 @@ void draw_hud(void)
     PrintString(SCR_1_PLANE, 1, 0, 0, "SCORE");
     PrintString(SCR_1_PLANE, 1, 14, 0, "HI");
     PrintString(SCR_1_PLANE, 1, 0, 1, "LIVES");
-    PrintString(SCR_1_PLANE, 1, 12, 1, "POWER");
+    PrintString(SCR_1_PLANE, 1, 10, 1, "POW");
+    PrintString(SCR_1_PLANE, 1, 16, 1, "LVL");
 }
 
 void draw_number(u8 x, u8 y, u32 val, u8 digits)
@@ -368,7 +370,8 @@ void update_hud(void)
     draw_number(6, 0, score, 7);
     draw_number(17, 0, hiscore, 6);
     draw_number(6, 1, (u32)player_lives, 2);
-    draw_number(18, 1, (u32)player_power, 1);
+    draw_number(14, 1, (u32)player_power, 1);
+    draw_number(20, 1, (u32)current_level, 2);
 }
 
 /* ============================================================
@@ -397,11 +400,11 @@ void title_screen(void)
     init_palettes();
 
     /* Title text */
-    PrintString(SCR_1_PLANE, 1, 4, 3, "SIDEWINDER");
+    PrintString(SCR_1_PLANE, 1, 4, 3, "<SIDEWINDER>");
     PrintString(SCR_1_PLANE, 1, 4, 5, "");
-    PrintString(SCR_1_PLANE, 1, 4, 6, "So!Kits");
+    PrintString(SCR_1_PLANE, 1, 4, 6, " So!Kansai");
 
-    PrintString(SCR_1_PLANE, 1, 7, 10, "(c) 2026");
+    PrintString(SCR_1_PLANE, 1, 4, 10,"(c)2026");
 
     blink = 0;
     while (1) {
@@ -477,7 +480,61 @@ void start_game(void)
     bg_scroll_x = 0;
 
     /* Level */
-    current_level = 0;
+    current_level = 1;
+    level_col = 0;
+    spawn_timer = 0;
+    spawn_index = 0;
+
+    /* Boss */
+    boss_active = 0;
+    boss_hp = 0;
+    boss_x = 0;
+    boss_y = 0;
+    boss_phase = 0;
+    boss_timer = 0;
+    boss_fire_cd = 0;
+    boss_hit_flash = 0;
+
+    /* HUD */
+    draw_hud();
+
+    game_state = STATE_PLAY;
+    frame_count = 0;
+}
+
+/* ============================================================
+ * Start level
+ * ============================================================ */
+void start_level(void)
+{
+    u8 i;
+
+//    init_palettes();
+//    init_tiles();
+//    init_starfield();
+
+    /* Enemies */
+    for (i = 0; i < MAX_ENEMIES; i++) {
+        enemies[i].active = 0;
+    }
+
+    /* Explosions */
+    for (i = 0; i < MAX_EXPLOSIONS; i++) {
+        explosions[i].active = 0;
+    }
+
+    /* Powerups */
+    for (i = 0; i < MAX_POWERUPS; i++) {
+        powerups[i].active = 0;
+    }
+
+    /* Scrolling */
+    scroll_x = 0;
+    scroll_speed = current_level;
+    bg_scroll_x = 0;
+
+    /* Level */
+    current_level = current_level + 1;
     level_col = 0;
     spawn_timer = 0;
     spawn_index = 0;
@@ -933,17 +990,15 @@ void draw_ship(void)
         /* Top-right (chained) */
         SetSprite(SPR_SHIP_TR, base_tile + 1, 0, (u8)(player_x + 8), (u8)player_y, 0);
         /* Bottom-left (chained) */
-        SetSprite(SPR_SHIP_BL, base_tile + 2, 1, (u8)player_x, (u8)(player_y + 8), 0);
+        SetSprite(SPR_SHIP_BL, base_tile + 2, 0, (u8)player_x, (u8)(player_y + 8), 0);
         /* Bottom-right (chained) */
-        SetSprite(SPR_SHIP_BR, base_tile + 3, 0, (u8)(player_x + 8), (u8)(player_y + 8), 0);
+        SetSprite(SPR_SHIP_BR, base_tile + 3, 1, (u8)(player_x + 8), (u8)(player_y + 8), 0);
 
         /* Thrust flame */
         if ((thrust_anim & 0x04) != 0) {
-            SetSprite(SPR_THRUST, TILE_THRUST_F1, 0,
-                      (u8)(player_x - 6), (u8)(player_y + 1), 1);
+            SetSprite(SPR_THRUST, TILE_THRUST_F1, 0, (u8)(player_x - 6), (u8)(player_y + 1), 1);
         } else {
-            SetSprite(SPR_THRUST, TILE_THRUST_F2, 0,
-                      (u8)(player_x - 8), (u8)(player_y + 1), 1);
+            SetSprite(SPR_THRUST, TILE_THRUST_F2, 0, (u8)(player_x - 8), (u8)(player_y + 1), 1);
         }
     } else {
         UnsetSprite(SPR_SHIP_TL);
@@ -1203,11 +1258,12 @@ void level_complete(void)
     PrintString(SCR_1_PLANE, 1, 3, 8, "STAGE CLEAR!");
     PrintString(SCR_1_PLANE, 1, 4, 10, "WELL DONE");
 
+    start_level();
     timer = 0;
-    while (timer < 240) {
+    while (timer < 20) {
         WaitVsync();
         timer++;
-        init_palettes();
+//        init_palettes();
         update_hud();
     }
 
