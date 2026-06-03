@@ -93,7 +93,7 @@
 #define MAX_LEVELS      10
 #define MAX_STIX        512
 #define MAX_CHASERS     4
-#define QIX_SEGS        5
+#define QIX_SEGS        4
 #define QIX_SKIP        3
 
 /* ============================================================
@@ -223,14 +223,29 @@ static u8 px_on_border(s16 px, s16 py)
 
 /* Is fb-pixel on any safe line the player can walk?
  * = border OR edge of filled region */
+/* Read pixel colour from fb shadow */
+static u8 fb_getpx(s16 px, s16 py)
+{
+    u8  tx, ty, lx, ly;
+    u16 word;
+    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
+    tx=(u8)(px>>3); ty=(u8)(py>>3);
+    lx=(u8)(7u-(px&7u));
+    ly=(u8)(py&7u);
+    word=fb[ty][tx][ly];
+    return (u8)((word>>(lx*2u))&3u);
+}
+
 static u8 px_walkable(s16 px, s16 py)
 {
     s16 tx, ty;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
     if(px_on_border(px,py)) return 1u;
-    /* Edge of filled region: tile is safe AND at least one neighbour isn't */
+    /* Walkable if on edge of filled region */
     tx=PX_TO_TX(px); ty=PX_TO_TY(py);
     if(!tmap_safe(tx,ty)) return 0u;
+    if(tmap[ty][tx]<=1u) return 0u; /* border tile not walkable here */
+    /* At least one neighbour must be open */
     if(!tmap_safe((s16)(tx+1),ty)||!tmap_safe((s16)(tx-1),ty)||
        !tmap_safe(tx,(s16)(ty+1))||!tmap_safe(tx,(s16)(ty-1))) return 1u;
     return 0u;
@@ -259,26 +274,32 @@ static void draw_border(void)
  * ============================================================ */
 static void redraw_fill_edges(void)
 {
+    /* Draw ONE white line at boundary between filled and open tiles.
+     * Draw on the LAST pixel of the filled tile (not into open space).
+     * This prevents double lines and gives clean traversable edges. */
     s16 tx, ty;
     for(ty=0;ty<(s16)FB_ROWS;ty++){
         for(tx=0;tx<(s16)FB_COLS;tx++){
-            if(!tmap[ty][tx]) continue;
-            if(tmap[ty][tx]==1u) continue; /* border */
+            if(tmap[ty][tx]<=1u) continue; /* only filled regions */
+            /* Right boundary: last column of this tile */
             if(!tmap_safe((s16)(tx+1),ty)){
-                s16 y; s16 ex=(s16)(tx*8+8);
-                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_DIM);
+                s16 y; s16 ex=(s16)(tx*8+7);
+                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_BRIGHT);
             }
+            /* Left boundary: first column of this tile */
             if(!tmap_safe((s16)(tx-1),ty)){
-                s16 y; s16 ex=(s16)(tx*8-1);
-                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_DIM);
+                s16 y; s16 ex=(s16)(tx*8);
+                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_BRIGHT);
             }
+            /* Bottom boundary: last row of this tile */
             if(!tmap_safe(tx,(s16)(ty+1))){
-                s16 x; s16 ey=(s16)(ty*8+8);
-                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_DIM);
+                s16 x; s16 ey=(s16)(ty*8+7);
+                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_BRIGHT);
             }
+            /* Top boundary: first row of this tile */
             if(!tmap_safe(tx,(s16)(ty-1))){
-                s16 x; s16 ey=(s16)(ty*8-1);
-                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_DIM);
+                s16 x; s16 ey=(s16)(ty*8);
+                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_BRIGHT);
             }
         }
     }
@@ -338,23 +359,26 @@ static u8  qix_skip;
 
 static void qix_erase(void)
 {
-    s16 dx, dy;
-    s16 len = 12;
+    s16 vx, vy, hx, hy;
+    s16 px, py, len, mag;
     u8  i, npts;
     npts = qix_npts;
     if(npts < 2u) return;
-    dx = (s16)(qix_x[npts-1] - qix_x[0]);
-    dy = (s16)(qix_y[npts-1] - qix_y[0]);
-    if(dx==0 && dy==0){ dx=1; dy=0; }
-    /* Erase all perpendicular lines */
-    for(i=0; i+1u < npts; i++){
-        s16 mx = (s16)((qix_x[i]+qix_x[i+1])/2);
-        s16 my = (s16)((qix_y[i]+qix_y[i+1])/2);
-        s16 scale = (s16)(len * (i+1u) / npts);
-        if(scale < 2) scale = 2;
+    vx=qix_vx; vy=qix_vy;
+    if(vx==0&&vy==0) vx=1;
+    mag=(s16)(sabs(vx)+sabs(vy));
+    if(mag==0) mag=1;
+    len=8;
+    px=(s16)((-vy)*len/mag);
+    py=(s16)(( vx)*len/mag);
+    if(px==0&&py==0) px=len;
+    for(i=0; i<npts&&i<3u; i++){
+        s16 scale=(i==(u8)(npts-1u))?100:(s16)(60+(i*20));
+        s16 px2=(s16)(px*scale/100), py2=(s16)(py*scale/100);
+        hx=qix_x[npts-1u-i]; hy=qix_y[npts-1u-i];
         {
-            s16 x1=(s16)(mx-(-dy)*scale/16), y1=(s16)(my-(dx)*scale/16);
-            s16 x2=(s16)(mx+(-dy)*scale/16), y2=(s16)(my+(dx)*scale/16);
+            s16 x1=(s16)(hx-px2), y1=(s16)(hy-py2);
+            s16 x2=(s16)(hx+px2), y2=(s16)(hy+py2);
             if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
             if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
             if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
@@ -362,65 +386,49 @@ static void qix_erase(void)
             fb_line(x1,y1,x2,y2,COL_BLACK);
         }
     }
-    /* Erase head line */
-    {
-        s16 hx=qix_x[npts-1], hy=qix_y[npts-1];
-        s16 px=(s16)((-dy)*len/16), py=(s16)((dx)*len/16);
-        if(px==0&&py==0) px=len/4;
-        fb_line((s16)(hx-px),(s16)(hy-py),(s16)(hx+px),(s16)(hy+py),COL_BLACK);
-    }
 }
 
 static void qix_draw(void)
 {
-    /* Qix: a line perpendicular to direction of travel, fading behind */
-    s16 dx, dy, hx, hy, px, py;
-    s16 len = 12; /* half-length of perpendicular line */
+    /* Qix: perpendicular lines to velocity, fading from head */
+    s16 vx, vy, hx, hy;
+    s16 px, py, len;
     u8  i, npts;
     npts = qix_npts;
     if(npts < 2u) return;
 
-    /* Direction of travel from oldest to newest */
-    dx = (s16)(qix_x[npts-1] - qix_x[0]);
-    dy = (s16)(qix_y[npts-1] - qix_y[0]);
+    /* Use actual velocity direction */
+    vx = qix_vx; vy = qix_vy;
+    if(vx==0 && vy==0){ vx=1; }
 
-    /* Perpendicular = rotate 90: (dx,dy) -> (-dy, dx) */
-    /* Normalise to unit-ish length */
-    if(dx==0 && dy==0){ dx=1; dy=0; }
-
-    /* Draw trailing dim lines at older positions */
-    for(i=0; i+1u < npts; i++){
-        s16 mx = (s16)((qix_x[i]+qix_x[i+1])/2);
-        s16 my = (s16)((qix_y[i]+qix_y[i+1])/2);
-        u8  col = (i >= (u8)(npts*2u/3u)) ? (u8)COL_BRIGHT : (u8)COL_DIM;
-        /* Perpendicular line at this trail point, scaled by age */
-        s16 scale = (s16)(len * (i+1u) / npts);
-        if(scale < 2) scale = 2;
-        {
-            s16 x1=(s16)(mx-(-dy)*scale/16), y1=(s16)(my-(dx)*scale/16);
-            s16 x2=(s16)(mx+(-dy)*scale/16), y2=(s16)(my+(dx)*scale/16);
-            if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
-            if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
-            if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
-            if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
-            fb_line(x1,y1,x2,y2,col);
-        }
-    }
-
-    /* Bright perpendicular line at head - clamped to interior */
-    hx = qix_x[npts-1]; hy = qix_y[npts-1];
-    px = (s16)((-dy) * len / 16);
-    py = (s16)(( dx) * len / 16);
-    if(px==0 && py==0){ px=len/4; }
-    /* Clamp endpoints to interior */
+    /* Perpendicular = (-vy, vx), normalise to fixed length */
+    /* Scale so perp is ~8px long regardless of velocity magnitude */
     {
-        s16 x1=(s16)(hx-px), y1=(s16)(hy-py);
-        s16 x2=(s16)(hx+px), y2=(s16)(hy+py);
-        if(x1<(s16)INT_X1) x1=(s16)INT_X1; if(x1>(s16)INT_X2) x1=(s16)INT_X2;
-        if(y1<(s16)INT_Y1) y1=(s16)INT_Y1; if(y1>(s16)INT_Y2) y1=(s16)INT_Y2;
-        if(x2<(s16)INT_X1) x2=(s16)INT_X1; if(x2>(s16)INT_X2) x2=(s16)INT_X2;
-        if(y2<(s16)INT_Y1) y2=(s16)INT_Y1; if(y2>(s16)INT_Y2) y2=(s16)INT_Y2;
-        fb_line(x1,y1,x2,y2,COL_BRIGHT);
+        s16 mag, px2, py2;
+        mag = (s16)(sabs(vx)+sabs(vy));
+        if(mag==0) mag=1;
+        len = 8;
+        px = (s16)((-vy) * len / mag);
+        py = (s16)(( vx) * len / mag);
+        if(px==0 && py==0){ px=len; }
+
+        /* Draw 3 lines: dim oldest, dim middle, bright head */
+        for(i=0; i<npts && i<3u; i++){
+            u8  col = (i==(u8)(npts-1u)) ? (u8)COL_BRIGHT : (u8)COL_DIM;
+            s16 scale = (i==(u8)(npts-1u)) ? 100 : (s16)(60+(i*20));
+            hx = qix_x[npts-1u-i]; hy = qix_y[npts-1u-i];
+            px2 = (s16)(px*scale/100);
+            py2 = (s16)(py*scale/100);
+            {
+                s16 x1=(s16)(hx-px2), y1=(s16)(hy-py2);
+                s16 x2=(s16)(hx+px2), y2=(s16)(hy+py2);
+                if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
+                if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
+                if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
+                if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
+                fb_line(x1,y1,x2,y2,col);
+            }
+        }
     }
 }
 
@@ -445,9 +453,9 @@ static void move_qix(void)
     ny=(s16)(qix_y[qix_npts-1]+qix_vy);
 
     bx=0u; by=0u;
-    /* Bounce off border pixels */
-    if(nx<=(s16)BDR_L||nx>=(s16)BDR_R) bx=1u;
-    if(ny<=(s16)BDR_T||ny>=(s16)BDR_B) by=1u;
+    /* Bounce off interior bounds */
+    if(nx<=(s16)INT_X1||nx>=(s16)INT_X2) bx=1u;
+    if(ny<=(s16)INT_Y1||ny>=(s16)INT_Y2) by=1u;
     /* Bounce off filled regions and stix (tile level) */
     {
         s16 ntx=PX_TO_TX(nx), nty=PX_TO_TY(ny);
@@ -462,8 +470,11 @@ static void move_qix(void)
         if(rnd()&1u){s16 v=(s16)(qix_vy+((rnd()&1u)?1:-1));if(v==0)v=1;if(v>3)v=3;if(v<-3)v=-3;qix_vy=v;}
     }
     if(by){qix_vy=(s16)(-qix_vy);ny=(s16)(qix_y[qix_npts-1]+qix_vy);}
-    if(nx<(s16)INT_X1)nx=(s16)INT_X1; if(nx>(s16)INT_X2)nx=(s16)INT_X2;
-    if(ny<(s16)INT_Y1)ny=(s16)INT_Y1; if(ny>(s16)INT_Y2)ny=(s16)INT_Y2;
+    /* Hard clamp - Qix never leaves interior */
+    if(nx<(s16)INT_X1) nx=(s16)INT_X1;
+    if(nx>(s16)INT_X2) nx=(s16)INT_X2;
+    if(ny<(s16)INT_Y1) ny=(s16)INT_Y1;
+    if(ny>(s16)INT_Y2) ny=(s16)INT_Y2;
 
     qix_erase();
     if(qix_npts<(u8)(QIX_SEGS+1)) qix_npts++;
@@ -725,13 +736,13 @@ static void do_fill(u8 slow)
     u8  d,found=0u;
     static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
 
-    /* Mark stix tiles safe */
+    /* Mark and paint stix path tiles as part of the fill */
     for(i=0;i<stix_len;i++){
         s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
         if(!tmap_safe(tx,ty)){
             tmap[ty][tx]=(u8)(2u+fill_color);
             fb_fill_tile((u8)tx,(u8)ty,2u);
-            fb_set_fill_pal((u8)tx,(u8)ty,(u8)(1u+(fill_color&7u)));
+            fb_set_fill_pal((u8)tx,(u8)ty,(u8)(1u+(fill_color&3u)));
             claimed_tiles++;
         }
     }
@@ -749,7 +760,7 @@ static void do_fill(u8 slow)
                 filled=(u16)(claimed_tiles-before);
                 pts=(u32)filled*(slow?2u:1u)*(u32)(level+1u);
                 pl_score+=pts;
-                fill_color=(u8)((fill_color+1u)&7u);
+                fill_color=(u8)(fill_color==0u?1u:0u); /* 2 colours per level */
                 play_sound(3);
                 found=1u;
                 break;
@@ -759,7 +770,9 @@ static void do_fill(u8 slow)
 
     stix_clear_tmap();
     stix_len=0u; pl_drawing=0u;
+    /* Redraw border - fill tiles may have overwritten border pixels */
     draw_border();
+    /* Redraw fill edges as bright white traversable lines */
     redraw_fill_edges();
     draw_hud();
 }
@@ -869,13 +882,13 @@ static void init_level(void)
     pl_dead_timer=0u; pl_gate=0u;
 
     /* Qix: centre, random velocity */
-    qix_x[0]=(s16)(FB_W/2); qix_y[0]=(s16)(FB_H/2);
+    qix_x[0]=(s16)((BDR_L+BDR_R)/2); qix_y[0]=(s16)((BDR_T+BDR_B)/2);
     qix_npts=1u; qix_skip=0u;
     qvx=(s16)((rnd()&1u)+2u); qvy=(s16)((rnd()&1u)+2u);
     if(rnd()&1u)qvx=(s16)(-qvx); if(rnd()&1u)qvy=(s16)(-qvy);
     qix_vx=qvx; qix_vy=qvy;
 
-    fill_color=(u8)(level&7u);
+    fill_color=(u8)((level&3u)*2u); /* 2 colours per level, unique per level pair */
     spawn_chasers();
     draw_hud();
     play_sound(1);
@@ -1035,18 +1048,28 @@ static void update_play(void)
         }
 
         if(!drawing) {
-            /* Free movement: project move onto border rectangle */
-            {
+            /* Free movement on border or set lines */
+            /* On outer border: constrain to border path */
+            /* On set lines (fill edges): free movement */
+            if(px_on_border(pl_px,pl_py)){
+                /* Border traversal: lock perpendicular axis */
                 s16 ex=npx, ey=npy;
-                /* Snap to nearest border edge based on current position */
-                if(pl_px==(s16)BDR_L||pl_px==(s16)BDR_R) ex=pl_px; /* on vert: only vert move */
-                if(pl_py==(s16)BDR_T||pl_py==(s16)BDR_B) ey=pl_py; /* on horiz: only horiz move */
-                /* Clamp to border bounds */
+                u8  on_left  =(u8)(pl_px==(s16)BDR_L);
+                u8  on_right =(u8)(pl_px==(s16)BDR_R);
+                u8  on_top   =(u8)(pl_py==(s16)BDR_T);
+                u8  on_bottom=(u8)(pl_py==(s16)BDR_B);
+                /* On vertical edges: only move vertically UNLESS at corner */
+                if((on_left||on_right) && !on_top && !on_bottom) ex=pl_px;
+                /* On horizontal edges: only move horizontally UNLESS at corner */
+                if((on_top||on_bottom) && !on_left && !on_right) ey=pl_py;
                 if(ex<(s16)BDR_L) ex=(s16)BDR_L;
                 if(ex>(s16)BDR_R) ex=(s16)BDR_R;
                 if(ey<(s16)BDR_T) ey=(s16)BDR_T;
                 if(ey>(s16)BDR_B) ey=(s16)BDR_B;
                 if(px_on_border(ex,ey)){ pl_px=ex; pl_py=ey; }
+            } else if(px_walkable(pl_px,pl_py)){
+                /* On set line: free movement along walkable pixels */
+                if(px_walkable(npx,npy)){ pl_px=npx; pl_py=npy; }
             }
 
         } else {
@@ -1146,7 +1169,7 @@ void main(void)
     {
         s16 qvx=(s16)((rnd()&1u)+2u), qvy=(s16)((rnd()&1u)+2u);
         if(rnd()&1u)qvx=(s16)(-qvx); if(rnd()&1u)qvy=(s16)(-qvy);
-        qix_x[0]=(s16)(FB_W/2); qix_y[0]=(s16)(FB_H/2);
+        qix_x[0]=(s16)((BDR_L+BDR_R)/2); qix_y[0]=(s16)((BDR_T+BDR_B)/2);
         qix_npts=1u; qix_skip=0u; qix_vx=qvx; qix_vy=qvy;
     }
 
