@@ -93,7 +93,7 @@
 #define MAX_LEVELS      10
 #define MAX_STIX        512
 #define MAX_CHASERS     4
-#define QIX_SEGS        20
+#define QIX_SEGS        5
 #define QIX_SKIP        3
 
 /* ============================================================
@@ -352,8 +352,15 @@ static void qix_erase(void)
         s16 my = (s16)((qix_y[i]+qix_y[i+1])/2);
         s16 scale = (s16)(len * (i+1u) / npts);
         if(scale < 2) scale = 2;
-        fb_line((s16)(mx-(-dy)*scale/16),(s16)(my-(dx)*scale/16),
-                (s16)(mx+(-dy)*scale/16),(s16)(my+(dx)*scale/16), COL_BLACK);
+        {
+            s16 x1=(s16)(mx-(-dy)*scale/16), y1=(s16)(my-(dx)*scale/16);
+            s16 x2=(s16)(mx+(-dy)*scale/16), y2=(s16)(my+(dx)*scale/16);
+            if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
+            if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
+            if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
+            if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
+            fb_line(x1,y1,x2,y2,COL_BLACK);
+        }
     }
     /* Erase head line */
     {
@@ -389,16 +396,32 @@ static void qix_draw(void)
         /* Perpendicular line at this trail point, scaled by age */
         s16 scale = (s16)(len * (i+1u) / npts);
         if(scale < 2) scale = 2;
-        fb_line((s16)(mx-(-dy)*scale/16),(s16)(my-(dx)*scale/16),
-                (s16)(mx+(-dy)*scale/16),(s16)(my+(dx)*scale/16), col);
+        {
+            s16 x1=(s16)(mx-(-dy)*scale/16), y1=(s16)(my-(dx)*scale/16);
+            s16 x2=(s16)(mx+(-dy)*scale/16), y2=(s16)(my+(dx)*scale/16);
+            if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
+            if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
+            if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
+            if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
+            fb_line(x1,y1,x2,y2,col);
+        }
     }
 
-    /* Bright perpendicular line at head */
+    /* Bright perpendicular line at head - clamped to interior */
     hx = qix_x[npts-1]; hy = qix_y[npts-1];
     px = (s16)((-dy) * len / 16);
     py = (s16)(( dx) * len / 16);
     if(px==0 && py==0){ px=len/4; }
-    fb_line((s16)(hx-px),(s16)(hy-py),(s16)(hx+px),(s16)(hy+py), COL_BRIGHT);
+    /* Clamp endpoints to interior */
+    {
+        s16 x1=(s16)(hx-px), y1=(s16)(hy-py);
+        s16 x2=(s16)(hx+px), y2=(s16)(hy+py);
+        if(x1<(s16)INT_X1) x1=(s16)INT_X1; if(x1>(s16)INT_X2) x1=(s16)INT_X2;
+        if(y1<(s16)INT_Y1) y1=(s16)INT_Y1; if(y1>(s16)INT_Y2) y1=(s16)INT_Y2;
+        if(x2<(s16)INT_X1) x2=(s16)INT_X1; if(x2>(s16)INT_X2) x2=(s16)INT_X2;
+        if(y2<(s16)INT_Y1) y2=(s16)INT_Y1; if(y2>(s16)INT_Y2) y2=(s16)INT_Y2;
+        fb_line(x1,y1,x2,y2,COL_BRIGHT);
+    }
 }
 
 static u8 qix_near(s16 px, s16 py)
@@ -623,7 +646,13 @@ static void cancel_stix(void)
 
 static void extend_stix(s16 px, s16 py)
 {
+    u16 i, check;
     if(stix_len>0u&&stix_x[stix_len-1]==px&&stix_y[stix_len-1]==py) return;
+    /* No backtracking: reject if pixel matches any recent stix point */
+    check = (stix_len > 8u) ? stix_len - 8u : 0u;
+    for(i=check; i<stix_len; i++){
+        if(stix_x[i]==px && stix_y[i]==py) return; /* blocked */
+    }
     if(stix_len>=MAX_STIX){cancel_stix();return;}
     stix_x[stix_len]=px; stix_y[stix_len]=py;
     fb_putpx(px,py,(pl_drawing==1u)?(u8)COL_BRIGHT:(u8)COL_MID);
@@ -835,7 +864,7 @@ static void init_level(void)
     draw_border();
 
     /* Player: left border, mid height */
-    pl_px=(s16)BDR_R; pl_py=(s16)(FB_H/2);
+    pl_px=(s16)BDR_L; pl_py=(s16)(FB_H/2);
     pl_drawing=0u; pl_frame=0u; pl_anim=0u;
     pl_dead_timer=0u; pl_gate=0u;
 
@@ -916,7 +945,7 @@ static void update_dead(void)
             /* Redraw open tiles black, keep fills */
             {u8 tx2,ty2; for(ty2=0;ty2<FB_ROWS;ty2++) for(tx2=0;tx2<FB_COLS;tx2++) if(!tmap[ty2][tx2]) fb_clear_tile(tx2,ty2);}
             draw_border(); redraw_fill_edges(); qix_draw();
-            pl_px=(s16)BDR_R; pl_py=(s16)(FB_H/2);
+            pl_px=(s16)BDR_L; pl_py=(s16)(FB_H/2);
             pl_drawing=0u; stix_len=0u;
             game_state=STATE_LEVEL_IN; state_timer=50u; play_sound(1);
         }
@@ -983,8 +1012,8 @@ static void update_play(void)
         if(can_move) {
             if     (joy & J_UP)    { npy--; moved=1u; }
             else if(joy & J_DOWN)  { npy++; moved=1u; }
-            else if(joy & J_LEFT)  { npx++; moved=1u; }
-            else if(joy & J_RIGHT) { npx--; moved=1u; }
+            else if(joy & J_LEFT)  { npx--; moved=1u; }
+            else if(joy & J_RIGHT) { npx++; moved=1u; }
         }
     }
 
