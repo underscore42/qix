@@ -338,36 +338,67 @@ static u8  qix_skip;
 
 static void qix_erase(void)
 {
-    /* Erase by clearing all trail segment lines */
-    u8 i;
-    for(i=0; i+1u < qix_npts; i++)
-        fb_line(qix_x[i],qix_y[i],qix_x[i+1],qix_y[i+1],COL_BLACK);
-    if(qix_npts > 0u){
-        s16 hx=qix_x[qix_npts-1], hy=qix_y[qix_npts-1];
-        fb_putpx(hx,hy,COL_BLACK);
-        fb_putpx((s16)(hx+1),hy,COL_BLACK);
-        fb_putpx(hx,(s16)(hy+1),COL_BLACK);
+    s16 dx, dy;
+    s16 len = 12;
+    u8  i, npts;
+    npts = qix_npts;
+    if(npts < 2u) return;
+    dx = (s16)(qix_x[npts-1] - qix_x[0]);
+    dy = (s16)(qix_y[npts-1] - qix_y[0]);
+    if(dx==0 && dy==0){ dx=1; dy=0; }
+    /* Erase all perpendicular lines */
+    for(i=0; i+1u < npts; i++){
+        s16 mx = (s16)((qix_x[i]+qix_x[i+1])/2);
+        s16 my = (s16)((qix_y[i]+qix_y[i+1])/2);
+        s16 scale = (s16)(len * (i+1u) / npts);
+        if(scale < 2) scale = 2;
+        fb_line((s16)(mx-(-dy)*scale/16),(s16)(my-(dx)*scale/16),
+                (s16)(mx+(-dy)*scale/16),(s16)(my+(dx)*scale/16), COL_BLACK);
+    }
+    /* Erase head line */
+    {
+        s16 hx=qix_x[npts-1], hy=qix_y[npts-1];
+        s16 px=(s16)((-dy)*len/16), py=(s16)((dx)*len/16);
+        if(px==0&&py==0) px=len/4;
+        fb_line((s16)(hx-px),(s16)(hy-py),(s16)(hx+px),(s16)(hy+py),COL_BLACK);
     }
 }
 
 static void qix_draw(void)
 {
-    u8 i, npts, col;
+    /* Qix: a line perpendicular to direction of travel, fading behind */
+    s16 dx, dy, hx, hy, px, py;
+    s16 len = 12; /* half-length of perpendicular line */
+    u8  i, npts;
     npts = qix_npts;
     if(npts < 2u) return;
-    /* Draw each segment: newer = brighter */
+
+    /* Direction of travel from oldest to newest */
+    dx = (s16)(qix_x[npts-1] - qix_x[0]);
+    dy = (s16)(qix_y[npts-1] - qix_y[0]);
+
+    /* Perpendicular = rotate 90: (dx,dy) -> (-dy, dx) */
+    /* Normalise to unit-ish length */
+    if(dx==0 && dy==0){ dx=1; dy=0; }
+
+    /* Draw trailing dim lines at older positions */
     for(i=0; i+1u < npts; i++){
-        if(i >= (u8)(npts/2u)) col = COL_BRIGHT;
-        else                   col = COL_DIM;
-        fb_line(qix_x[i],qix_y[i],qix_x[i+1],qix_y[i+1],col);
+        s16 mx = (s16)((qix_x[i]+qix_x[i+1])/2);
+        s16 my = (s16)((qix_y[i]+qix_y[i+1])/2);
+        u8  col = (i >= (u8)(npts*2u/3u)) ? (u8)COL_BRIGHT : (u8)COL_DIM;
+        /* Perpendicular line at this trail point, scaled by age */
+        s16 scale = (s16)(len * (i+1u) / npts);
+        if(scale < 2) scale = 2;
+        fb_line((s16)(mx-(-dy)*scale/16),(s16)(my-(dx)*scale/16),
+                (s16)(mx+(-dy)*scale/16),(s16)(my+(dx)*scale/16), col);
     }
-    /* Bright head */
-    {
-        s16 hx=qix_x[npts-1], hy=qix_y[npts-1];
-        fb_putpx(hx,hy,COL_BRIGHT);
-        fb_putpx((s16)(hx+1),hy,COL_BRIGHT);
-        fb_putpx(hx,(s16)(hy+1),COL_BRIGHT);
-    }
+
+    /* Bright perpendicular line at head */
+    hx = qix_x[npts-1]; hy = qix_y[npts-1];
+    px = (s16)((-dy) * len / 16);
+    py = (s16)(( dx) * len / 16);
+    if(px==0 && py==0){ px=len/4; }
+    fb_line((s16)(hx-px),(s16)(hy-py),(s16)(hx+px),(s16)(hy+py), COL_BRIGHT);
 }
 
 static u8 qix_near(s16 px, s16 py)
@@ -965,14 +996,13 @@ static void update_play(void)
 
     if(moved) {
         on_bdr  = px_on_border(npx, npy);
-        /* Open = inside border AND not in outermost tile ring AND not filled */
+        /* Open = strictly inside the border (not on border line, not filled) */
         {
             s16 itx=PX_TO_TX(npx), ity=PX_TO_TY(npy);
-            u8  in_bdr_tile=(u8)(itx==0||itx==(s16)(FB_COLS-1)||
-                                 ity==0||ity==(s16)(FB_ROWS-1));
-            in_open = (u8)(npx>=(s16)INT_X1 && npx<=(s16)INT_X2 &&
-                           npy>=(s16)INT_Y1 && npy<=(s16)INT_Y2 &&
-                           !in_bdr_tile && tmap[ity][itx]==0u);
+            in_open = (u8)(!on_bdr &&
+                           npx>(s16)BDR_L && npx<(s16)BDR_R &&
+                           npy>(s16)BDR_T && npy<(s16)BDR_B &&
+                           tmap[ity][itx]==0u);
         }
 
         if(!drawing) {
