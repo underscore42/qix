@@ -1,1380 +1,1115 @@
-/* main.c - Sidewinder
- * NGPC homebrew side-scrolling shooter
- * Single-file C89 architecture for cc900 compiler
+/* main.c - QIX  (NGPC homebrew, cc900 C89)
+ *
+ * Screen: 160x152 px, 20x19 tiles
+ * Layout:
+ *   HUD:   tile rows 0-1  (SCR_2_PLANE, system font)
+ *   Field: tile rows 2-18, cols 1-18  (SCR_1_PLANE, framebuffer)
+ *          = 18 cols x 17 rows = 306 tiles
+ *          pixel area 144 x 136 px starting at screen pixel (8, 16)
+ *
+ * Tile RAM:
+ *   0..127   system font  (SysSetSystemFont)
+ *   128..191 sprite tiles (InstallTileSetAt offset 128)
+ *   256..561 framebuffer  (306 tiles, FB_TILE_BASE=256)
+ *
+ * Framebuffer pixel coords (0,0) = screen pixel (8,16)
+ *   width  = 144  (18 tiles * 8)
+ *   height = 136  (17 tiles * 8)
+ *
+ * Border: 1px rectangle at fb pixels x=0, x=143, y=0, y=135
+ * Traversal path (player walks on): exactly the border rectangle
+ * Interior (Qix+stix): x 1..142, y 1..134
  */
-
 #define CARTHDR_IMPL
 #include "carthdr.h"
 #include "library.h"
 #include "tiles.h"
 
-/* ============================================================
- * Hardware pointers (non-volatile per cc900 requirement)
- * ============================================================ */
-
-/* NGPC RGB macro: r|(g<<4)|(b<<8) - each 0-15 */
+/* ============================================================ */
 #define NGPC_RGB(r,g,b) ((u16)((r)|((g)<<4)|((b)<<8)))
+#define REG_SND_FREQ1   (*(u16*)0x8070)
+#define REG_SND_CTRL1   (*(u8* )0x8074)
+#define REG_SND_FREQ2   (*(u16*)0x8078)
+#define REG_SND_CTRL2   (*(u8* )0x807C)
+/* ============================================================ */
 
-/* ============================================================
- * Constants
- * ============================================================ */
-#define TILE_W        20
-#define TILE_H        19
+/* Framebuffer geometry
+ * Full screen width, rows 2-18
+ * Font tiles: 0..143 (SysSetSystemFont)
+ * FB tiles:   144..483 (20*17=340 tiles) - safely under 511
+ * Sprite tiles: not in TILE_RAM - sprites use 0x8800
+ */
+#define FB_TILE_BASE    144
+#define FB_COLS         20
+#define FB_ROWS         17
+#define FB_W            160   /* 20*8 */
+#define FB_H            136   /* 17*8 */
+#define FB_SCR_TX       0     /* screen tile col where fb starts */
+#define FB_SCR_TY       2     /* screen tile row where fb starts */
+
+/* Border: 1px rectangle on tile col/row boundaries
+ * BDR_L = right edge of tile col 0 = pixel 7
+ * BDR_R = left edge of tile col 19 = pixel 152
+ * BDR_T = bottom edge of fb tile row 0 = pixel 7
+ * BDR_B = top edge of fb tile row 16 = pixel 128
+ * This means border pixels are at the edge of tiles, interior starts
+ * at tile col 1 pixel 0 (x=8) which is cleanly in a non-border tile.
+ */
+#define BDR_L           7
+#define BDR_R           152
+#define BDR_T           7
+#define BDR_B           128
+
+/* Interior (Qix roams, stix drawn) - starts at tile col 1 */
+#define INT_X1          8
+#define INT_X2          151
+#define INT_Y1          8
+#define INT_Y2          127
+
+/* Mirror X coordinate for tile map lookup (matches fb_putpx mirror) */
+#define PX_TO_TX(px)  ((s16)((px)>>3))  /* no tile mirror needed - fb_putpx handles it */
+#define PX_TO_TY(py)  ((s16)((py)>>3))
+
+/* TILE_RAM */
+#define TILE_RAM_BASE   ((u16*)0xA000)
+
+/* Pixel colour indices for palette 0 on SCR_1_PLANE */
+#define COL_BLACK   0
+#define COL_DIM     1
+#define COL_BRIGHT  2
+#define COL_MID     3
 
 /* Game states */
-#define STATE_TITLE   0
-#define STATE_PLAY    1
-#define STATE_DEAD    2
-#define STATE_GAMEOVER 3
-#define STATE_PAUSED  4
-#define STATE_COMPLETE 5
+#define STATE_TITLE     0
+#define STATE_LEVEL_IN  1
+#define STATE_PLAY      2
+#define STATE_DEAD      3
+#define STATE_COMPLETE  4
+#define STATE_GAMEOVER  5
 
-/* Boss */
-#define BOSS_COL        240
-#define BOSS_MAX_HP     20
-#define BOSS_W          3
-#define BOSS_H          3
-#define SPR_BOSS_BASE   32
-
-/* Player */
-#define PLAYER_SPEED    2
-#define PLAYER_XMIN     4
-#define PLAYER_XMAX     144
-#define PLAYER_YMIN     8
-#define PLAYER_YMAX     136
-
-/* Bullets */
-#define MAX_BULLETS     6
-#define BULLET_SPEED    4
-
-/* Enemies */
-#define MAX_ENEMIES     8
-#define ENEMY_SPEED     1
-
-/* Explosions */
-#define MAX_EXPLOSIONS  4
-#define EXPL_FRAMES     4
-#define EXPL_TICKS      6
-
-/* Power-ups */
-#define MAX_POWERUPS    2
-#define POWERUP_SPEED   1
-
-/* Sprite allocation */
-#define SPR_SHIP_TL     0
-#define SPR_SHIP_TR     1
-#define SPR_SHIP_BL     2
-#define SPR_SHIP_BR     3
-#define SPR_THRUST      4
-#define SPR_BULLET_BASE 5
-#define SPR_ENEMY_BASE  (SPR_BULLET_BASE + MAX_BULLETS)
-#define SPR_EXPL_BASE   (SPR_ENEMY_BASE + MAX_ENEMIES)
-#define SPR_POWER_BASE  (SPR_EXPL_BASE + MAX_EXPLOSIONS)
-
-/* Level data */
-#define LEVEL_COLS      256
-#define NUM_LEVELS      3
+/* Gameplay constants */
+#define PLAYER_LIVES    3
+#define FILL_TARGET     75
+#define MAX_LEVELS      10
+#define MAX_STIX        512
+#define MAX_CHASERS     4
+#define QIX_SEGS        20
+#define QIX_SKIP        3
 
 /* ============================================================
- * Structures
+ * Framebuffer shadow + TILE_RAM access
  * ============================================================ */
-typedef struct {
-    s16 x, y;
-    u8 active;
-} Bullet;
+static u16 fb[FB_ROWS][FB_COLS][8]; /* shadow copy */
 
-typedef struct {
-    s16 x, y;
-    s16 vx, vy;
-    u8 type;     /* 0=grunt, 1=wave, 2=dive */
-    u8 hp;
-    u8 active;
-    u16 timer;
-} Enemy;
-
-typedef struct {
-    s16 x, y;
-    u8 frame;
-    u8 timer;
-    u8 active;
-} Explosion;
-
-typedef struct {
-    s16 x, y;
-    u8 type;    /* 0=speed, 1=double, 2=triple */
-    u8 active;
-} Powerup;
-
-/* ============================================================
- * Globals
- * ============================================================ */
-u8 game_state;
-u8 joy, joy_prev, joy_edge;
-
-/* Player */
-s16 player_x, player_y;
-u8  player_lives;
-u8  player_power;       /* 0=single, 1=double, 2=triple */
-u8  player_speed;       /* base speed + power-ups */
-u8  ship_frame;         /* 0=level, 1=up, 2=down */
-u8  thrust_anim;
-u8  fire_cooldown;
-u8  invuln_timer;
-
-/* Score */
-u32 score;
-u32 hiscore;
-
-/* Arrays */
-Bullet    bullets[MAX_BULLETS];
-Enemy     enemies[MAX_ENEMIES];
-Explosion explosions[MAX_EXPLOSIONS];
-Powerup   powerups[MAX_POWERUPS];
-
-/* Scrolling */
-u16 scroll_x;           /* pixel scroll position */
-u16 scroll_speed;
-u16 bg_scroll_x;        /* parallax background */
-
-/* Level */
-u8 current_level;
-u16 level_col;          /* current column in level data */
-u8 spawn_timer;
-
-/* Boss */
-u8  boss_active;
-u8  boss_hp;
-s16 boss_x, boss_y;
-u8  boss_phase;
-u16 boss_timer;
-u8  boss_fire_cd;
-u8  boss_hit_flash;
-
-/* Frame counter */
-u16 frame_count;
-
-/* Wall map: top and bottom wall height per column (in tiles) */
-/* Level terrain data: each byte = top_wall_height | (bottom_wall_height << 4) */
-static const u8 level1_terrain[LEVEL_COLS] = {
-    /* Open space — no walls for first 32 columns */
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    /* Gentle walls appear */
-    0x11,0x11,0x11,0x11,0x11,0x11,0x11,0x11,
-    0x11,0x11,0x22,0x22,0x22,0x22,0x22,0x22,
-    0x22,0x22,0x22,0x22,0x11,0x11,0x11,0x11,
-    0x11,0x11,0x00,0x00,0x00,0x00,0x00,0x00,
-    /* Narrow corridor */
-    0x00,0x00,0x11,0x22,0x33,0x33,0x44,0x44,
-    0x44,0x44,0x44,0x44,0x33,0x33,0x22,0x11,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    /* Asteroid field (irregular walls) */
-    0x10,0x20,0x30,0x20,0x10,0x01,0x02,0x03,
-    0x02,0x01,0x21,0x12,0x31,0x13,0x22,0x22,
-    0x11,0x00,0x00,0x11,0x22,0x33,0x22,0x11,
-    0x00,0x00,0x10,0x20,0x10,0x00,0x01,0x02,
-    /* Continue open */
-    0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    /* Approach station — heavy walls */
-    0x22,0x22,0x33,0x33,0x44,0x44,0x44,0x44,
-    0x33,0x33,0x22,0x22,0x22,0x33,0x44,0x55,
-    0x55,0x55,0x55,0x44,0x33,0x22,0x11,0x00,
-    0x00,0x00,0x11,0x22,0x33,0x44,0x44,0x33,
-    /* Final stretch */
-    0x22,0x11,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-};
-
-/* Enemy spawn data: column, type, y_pos */
-typedef struct {
-    u8 col;
-    u8 type;
-    u8 y;
-} SpawnEntry;
-
-static const SpawnEntry level1_spawns[] = {
-    { 20, 0, 40}, { 22, 0, 80}, { 24, 0, 60},
-    { 35, 1, 30}, { 36, 1, 50}, { 37, 1, 70},
-    { 50, 0, 40}, { 52, 2, 76}, { 54, 0, 100},
-    { 65, 1, 20}, { 66, 1, 50}, { 67, 1, 80}, { 68, 1, 110},
-    { 80, 2, 40}, { 82, 2, 80}, { 84, 0, 60},
-    { 95, 0, 30}, { 96, 0, 60}, { 97, 0, 90}, { 98, 0, 120},
-    {110, 1, 50}, {112, 2, 76}, {114, 1, 100},
-    {130, 0, 40}, {132, 0, 80}, {134, 2, 60},
-    {140, 1, 30}, {141, 1, 50}, {142, 1, 70}, {143, 1, 90},
-    {160, 0, 40}, {162, 0, 80}, {164, 0, 60}, {166, 0, 100},
-    {180, 2, 30}, {182, 2, 60}, {184, 2, 90},
-    {200, 0, 50}, {202, 1, 76}, {204, 0, 100},
-    {220, 0, 30}, {222, 0, 50}, {224, 0, 70}, {226, 0, 90},
-    {228, 0, 110},
-    {255, 0, 0}  /* sentinel */
-};
-
-static u8 spawn_index;
-
-/* ============================================================
- * Forward declarations
- * ============================================================ */
-void init_palettes(void);
-void init_tiles(void);
-void init_starfield(void);
-void draw_hud(void);
-void update_hud(void);
-void title_screen(void);
-void start_game(void);
-void start_level(void);
-void update_player(void);
-void update_bullets(void);
-void update_enemies(void);
-void update_explosions(void);
-void update_powerups(void);
-void check_collisions(void);
-void scroll_level(void);
-void spawn_enemy(u8 type, s16 x, s16 y);
-void spawn_explosion(s16 x, s16 y);
-void spawn_powerup(s16 x, s16 y, u8 type);
-void fire_bullet(void);
-void draw_ship(void);
-void draw_number(u8 x, u8 y, u32 val, u8 digits);
-void kill_player(void);
-void spawn_boss(void);
-void update_boss(void);
-void draw_boss(void);
-void level_complete(void);
-
-/* ============================================================
- * Palette setup
- * ============================================================ */
-void init_palettes(void)
+static void fb_putpx(s16 px, s16 py, u8 col)
 {
-    /* Sprite palettes */
-    /* Pal 0 - Ship: transparent, dark_blue, light_blue, white */
-    SetPalette(SPRITE_PLANE, 0, NGPC_RGB(0,0,0),
-               NGPC_RGB(2,3,7), NGPC_RGB(5,8,13), NGPC_RGB(14,14,15));
+    u8   tx, ty, lx, ly;
+    u16  tid, mask, bits;
+    u16 *tr;
+    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return;
+    tx=(u8)(px>>3); ty=(u8)(py>>3);
+    lx=(u8)(7u-(px&7u));  /* NGPC tiles: pixel 0=leftmost is MSB end */
+    ly=(u8)(py&7u);
+    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    mask=(u16)(~(3u<<(lx*2u)));
+    bits=(u16)((u16)(col&3u)<<(lx*2u));
+    fb[ty][tx][ly]=(u16)((fb[ty][tx][ly]&mask)|bits);
+    tr=TILE_RAM_BASE+tid*8u;
+    tr[ly]=fb[ty][tx][ly];
+}
 
-    /* Pal 1 - Thrust/explosion: transparent, dark_orange, orange, yellow */
-    SetPalette(SPRITE_PLANE, 1, NGPC_RGB(0,0,0),
-               NGPC_RGB(8,3,0), NGPC_RGB(12,6,0), NGPC_RGB(15,13,3));
+static void fb_fill_tile(u8 tx, u8 ty, u8 col)
+{
+    u16  tid, rv;
+    u16 *tr;
+    u8   p, r;
+    if(tx>=FB_COLS||ty>=FB_ROWS) return;
+    rv=0u;
+    for(p=0;p<8u;p++) rv|=(u16)((u16)(col&3u)<<(p*2u));
+    for(r=0;r<8u;r++) fb[ty][tx][r]=rv;
+    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    tr=TILE_RAM_BASE+tid*8u;
+    for(r=0;r<8u;r++) tr[r]=rv;
+}
 
-    /* Pal 2 - Bullets: transparent, dark_red, red, white */
-    SetPalette(SPRITE_PLANE, 2, NGPC_RGB(0,0,0),
-               NGPC_RGB(8,0,0), NGPC_RGB(15,2,2), NGPC_RGB(15,15,15));
+static void fb_clear_tile(u8 tx, u8 ty)
+{
+    u16  tid;
+    u16 *tr;
+    u8   r;
+    if(tx>=FB_COLS||ty>=FB_ROWS) return;
+    for(r=0;r<8u;r++) fb[ty][tx][r]=0u;
+    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    tr=TILE_RAM_BASE+tid*8u;
+    for(r=0;r<8u;r++) tr[r]=0u;
+}
 
-    /* Pal 3 - Enemies: transparent, dark_green, green, white */
-    SetPalette(SPRITE_PLANE, 3, NGPC_RGB(0,0,0),
-               NGPC_RGB(1,5,1), NGPC_RGB(3,10,3), NGPC_RGB(12,15,12));
+static void fb_clear(void)
+{
+    u8 tx, ty;
+    for(ty=0;ty<FB_ROWS;ty++)
+        for(tx=0;tx<FB_COLS;tx++)
+            fb_clear_tile(tx,ty);
+}
 
-    /* Pal 4 - Powerup: transparent, dark_green, bright_green, white */
-    SetPalette(SPRITE_PLANE, 4, NGPC_RGB(0,0,0),
-               NGPC_RGB(0,6,2), NGPC_RGB(2,12,4), NGPC_RGB(15,15,15));
+/* Place all fb tiles on SCR_1 once */
+static void fb_place_tiles(void)
+{
+    u8 tx, ty;
+    for(ty=0;ty<FB_ROWS;ty++)
+        for(tx=0;tx<FB_COLS;tx++){
+            u16 tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+            PutTile(SCR_1_PLANE,0,(u8)(tx+FB_SCR_TX),(u8)(ty+FB_SCR_TY),tid);
+        }
+}
 
-    /* Scroll 1 palettes (terrain) */
-    /* Pal 0 - Walls: black, dark_grey, grey, light_grey */
-    SetPalette(SCR_1_PLANE, 0, NGPC_RGB(0,0,0),
-               NGPC_RGB(3,3,4), NGPC_RGB(6,6,7), NGPC_RGB(10,10,11));
+/* Switch a fb tile to use a fill palette */
+static void fb_set_fill_pal(u8 tx, u8 ty, u8 pal)
+{
+    u16 tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    PutTile(SCR_1_PLANE,pal,(u8)(tx+FB_SCR_TX),(u8)(ty+FB_SCR_TY),tid);
+}
 
-    /* Scroll 2 palettes (starfield) */
-    /* Pal 0 - Stars: black(bg), dim_star, bright_star, white */
-    SetPalette(SCR_2_PLANE, 0, NGPC_RGB(0,0,1),
-               NGPC_RGB(7,7,10), NGPC_RGB(12,12,15), NGPC_RGB(15,15,15));
+/* Restore a fb tile to palette 0 */
+static void fb_restore_pal(u8 tx, u8 ty)
+{
+    u16 tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    PutTile(SCR_1_PLANE,0,(u8)(tx+FB_SCR_TX),(u8)(ty+FB_SCR_TY),tid);
+}
 
-    /* Pal 1 - HUD text */
-    SetPalette(SCR_1_PLANE, 1, NGPC_RGB(0,0,0),
-               NGPC_RGB(8,8,10), NGPC_RGB(12,12,14), NGPC_RGB(15,15,15));
-
-    /* Background color: deep space blue-black */
-    SetBackgroundColour(NGPC_RGB(0,0,1));
-    BG_COL = 0x80;
+/* Bresenham line */
+static void fb_line(s16 x0,s16 y0,s16 x1,s16 y1,u8 col)
+{
+    s16 dx,dy,sx,sy,err,e2;
+    dx=(x1>x0)?(s16)(x1-x0):(s16)(x0-x1);
+    dy=(y1>y0)?(s16)(y1-y0):(s16)(y0-y1);
+    sx=(x0<x1)?1:-1; sy=(y0<y1)?1:-1;
+    err=dx-dy;
+    for(;;){
+        fb_putpx(x0,y0,col);
+        if(x0==x1&&y0==y1) break;
+        e2=(s16)(2*err);
+        if(e2>-dy){err=(s16)(err-dy);x0=(s16)(x0+sx);}
+        if(e2< dx){err=(s16)(err+dx);y0=(s16)(y0+sy);}
+    }
 }
 
 /* ============================================================
- * Tile installation
+ * Tile map (safe tracking)
+ * tmap[ty][tx]: 0=open, 1=border, 2..9=fill colour+2
  * ============================================================ */
-void init_tiles(void)
+static u8 tmap[FB_ROWS][FB_COLS];
+static u8 stix_tmap[FB_ROWS][FB_COLS]; /* stix in-progress */
+
+static u8 tmap_safe(s16 tx, s16 ty)
 {
-    /* Install all sprite/tile data starting at TILE_SHIP_LEVEL */
-    InstallTileSetAt(all_tiles, TILE_COUNT * 8, TILE_SHIP_LEVEL);
+    if(tx<0||tx>=(s16)FB_COLS||ty<0||ty>=(s16)FB_ROWS) return 0u;
+    /* Outermost tiles contain the border line - flood fill boundary */
+    if(tx==0||tx==(s16)(FB_COLS-1)||ty==0||ty==(s16)(FB_ROWS-1)) return 1u;
+    return (tmap[ty][tx]!=0u)?1u:0u;
+}
+
+/* Is fb-pixel on the border rectangle (not beyond corners)? */
+static u8 px_on_border(s16 px, s16 py)
+{
+    /* Left/right edges: only within top-bottom range */
+    if((px==(s16)BDR_L||px==(s16)BDR_R) &&
+       py>=(s16)BDR_T && py<=(s16)BDR_B) return 1u;
+    /* Top/bottom edges: only within left-right range */
+    if((py==(s16)BDR_T||py==(s16)BDR_B) &&
+       px>=(s16)BDR_L && px<=(s16)BDR_R) return 1u;
+    return 0u;
+}
+
+/* Is fb-pixel on any safe line the player can walk?
+ * = border OR edge of filled region */
+static u8 px_walkable(s16 px, s16 py)
+{
+    s16 tx, ty;
+    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
+    if(px_on_border(px,py)) return 1u;
+    /* Edge of filled region: tile is safe AND at least one neighbour isn't */
+    tx=PX_TO_TX(px); ty=PX_TO_TY(py);
+    if(!tmap_safe(tx,ty)) return 0u;
+    if(!tmap_safe((s16)(tx+1),ty)||!tmap_safe((s16)(tx-1),ty)||
+       !tmap_safe(tx,(s16)(ty+1))||!tmap_safe(tx,(s16)(ty-1))) return 1u;
+    return 0u;
 }
 
 /* ============================================================
- * Starfield on scroll plane 2
+ * Border draw - perfect rectangle, 1px
  * ============================================================ */
-void init_starfield(void)
+static void draw_border(void)
 {
-    u8 x, y;
-    u16 rng;
+    s16 i;
+    /* Top and bottom: BDR_L to BDR_R */
+    for(i=(s16)BDR_L;i<=(s16)BDR_R;i++){
+        fb_putpx(i,(s16)BDR_T,COL_BRIGHT);
+        fb_putpx(i,(s16)BDR_B,COL_BRIGHT);
+    }
+    /* Left and right: BDR_T+1 to BDR_B-1 (corners already drawn) */
+    for(i=(s16)(BDR_T+1);i<=(s16)(BDR_B-1);i++){
+        fb_putpx((s16)BDR_L,i,COL_BRIGHT);
+        fb_putpx((s16)BDR_R,i,COL_BRIGHT);
+    }
+}
 
-    ClearScreen(SCR_2_PLANE);
-
-    /* Fill every tile with a star pattern - vary tile choice */
-    rng = 0xACE1;
-    for (y = 0; y < 19; y++) {
-        for (x = 0; x < 32; x++) {
-            rng ^= rng << 7;
-            rng ^= rng >> 9;
-            rng ^= rng << 8;
-            if ((rng & 0x0F) < 2) {
-                PutTile(SCR_2_PLANE, 0, x, y, TILE_STAR_1 + (rng >> 4) % 3);
+/* ============================================================
+ * Fill edge redraw after fill
+ * ============================================================ */
+static void redraw_fill_edges(void)
+{
+    s16 tx, ty;
+    for(ty=0;ty<(s16)FB_ROWS;ty++){
+        for(tx=0;tx<(s16)FB_COLS;tx++){
+            if(!tmap[ty][tx]) continue;
+            if(tmap[ty][tx]==1u) continue; /* border */
+            if(!tmap_safe((s16)(tx+1),ty)){
+                s16 y; s16 ex=(s16)(tx*8+8);
+                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_DIM);
+            }
+            if(!tmap_safe((s16)(tx-1),ty)){
+                s16 y; s16 ex=(s16)(tx*8-1);
+                for(y=(s16)(ty*8);y<(s16)(ty*8+8);y++) fb_putpx(ex,y,COL_DIM);
+            }
+            if(!tmap_safe(tx,(s16)(ty+1))){
+                s16 x; s16 ey=(s16)(ty*8+8);
+                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_DIM);
+            }
+            if(!tmap_safe(tx,(s16)(ty-1))){
+                s16 x; s16 ey=(s16)(ty*8-1);
+                for(x=(s16)(tx*8);x<(s16)(tx*8+8);x++) fb_putpx(x,ey,COL_DIM);
             }
         }
     }
 }
 
 /* ============================================================
- * HUD (uses scroll plane 1, rows 0-1)
+ * HUD (SCR_2_PLANE rows 0-1, system font)
+ * Layout: QIX  SCORE:000000  LV:01  LIVES:###
+ *         00%
  * ============================================================ */
-void draw_hud(void)
+static u8  pl_lives;
+static u32 pl_score;
+static u8  level;
+static u16 claimed_tiles;
+static u16 total_tiles;
+
+/* Player state needed by draw_hud */
+static s16 pl_px, pl_py;
+static u8  pl_drawing;
+static u8  pl_frame, pl_anim;
+static u8  pl_dead_timer;
+static u8  pl_gate;
+
+static void draw_hud(void)
 {
-    PrintString(SCR_1_PLANE, 1, 0, 0, "SCORE");
-    PrintString(SCR_1_PLANE, 1, 14, 0, "HI");
-    PrintString(SCR_1_PLANE, 1, 0, 1, "LIVES");
-    PrintString(SCR_1_PLANE, 1, 10, 1, "POW");
-    PrintString(SCR_1_PLANE, 1, 16, 1, "LVL");
+    u16 pct;
+    pct=(total_tiles>0u)?(u16)(((u32)claimed_tiles*100u)/(u32)total_tiles):0u;
+    PrintString(SCR_2_PLANE,0,0,0,"QIX ");
+    PrintNumber(SCR_2_PLANE,0,4,0,(u16)(pl_score>65535u?65535u:(u16)pl_score),6);
+    PrintString(SCR_2_PLANE,0,11,0,"L");
+    PrintNumber(SCR_2_PLANE,0,12,0,(u16)level,2);
+    PrintString(SCR_2_PLANE,0,15,0,"x");
+    PrintNumber(SCR_2_PLANE,0,16,0,(u16)pl_lives,1);
+    /* Row 1: pct, player px/py, drawing state */
+    PrintNumber(SCR_2_PLANE,0,0,1,pct,3);
+    PrintString(SCR_2_PLANE,0,3,1,"%");
+    PrintNumber(SCR_2_PLANE,0,5,1,(u16)pl_px,3);
+    PrintNumber(SCR_2_PLANE,0,9,1,(u16)pl_py,3);
+    PrintNumber(SCR_2_PLANE,0,13,1,(u16)pl_drawing,1);
 }
 
-void draw_number(u8 x, u8 y, u32 val, u8 digits)
+/* ============================================================
+ * Pseudorandom
+ * ============================================================ */
+static u16 lfsr_st=0xACE1u;
+static u16 rnd(void){u16 b=((lfsr_st>>0)^(lfsr_st>>2)^(lfsr_st>>3)^(lfsr_st>>5))&1u;lfsr_st=(u16)((lfsr_st>>1)|(b<<15));return lfsr_st;}
+static s16 sabs(s16 v){return(v<0)?(s16)(-v):v;}
+
+/* ============================================================
+ * Qix
+ * ============================================================ */
+static s16 qix_x[QIX_SEGS+1];
+static s16 qix_y[QIX_SEGS+1];
+static u8  qix_npts;
+static s16 qix_vx, qix_vy;
+static u8  qix_skip;
+
+static void qix_erase(void)
+{
+    /* Erase by clearing all trail segment lines */
+    u8 i;
+    for(i=0; i+1u < qix_npts; i++)
+        fb_line(qix_x[i],qix_y[i],qix_x[i+1],qix_y[i+1],COL_BLACK);
+    if(qix_npts > 0u){
+        s16 hx=qix_x[qix_npts-1], hy=qix_y[qix_npts-1];
+        fb_putpx(hx,hy,COL_BLACK);
+        fb_putpx((s16)(hx+1),hy,COL_BLACK);
+        fb_putpx(hx,(s16)(hy+1),COL_BLACK);
+    }
+}
+
+static void qix_draw(void)
+{
+    u8 i, npts, col;
+    npts = qix_npts;
+    if(npts < 2u) return;
+    /* Draw each segment: newer = brighter */
+    for(i=0; i+1u < npts; i++){
+        if(i >= (u8)(npts/2u)) col = COL_BRIGHT;
+        else                   col = COL_DIM;
+        fb_line(qix_x[i],qix_y[i],qix_x[i+1],qix_y[i+1],col);
+    }
+    /* Bright head */
+    {
+        s16 hx=qix_x[npts-1], hy=qix_y[npts-1];
+        fb_putpx(hx,hy,COL_BRIGHT);
+        fb_putpx((s16)(hx+1),hy,COL_BRIGHT);
+        fb_putpx(hx,(s16)(hy+1),COL_BRIGHT);
+    }
+}
+
+static u8 qix_near(s16 px, s16 py)
 {
     u8 i;
-    u8 buf[8];
-    u32 v;
+    for(i=0;i<qix_npts;i++)
+        if(sabs((s16)(qix_x[i]-px))<=2&&sabs((s16)(qix_y[i]-py))<=2) return 1u;
+    return 0u;
+}
 
-    v = val;
-    for (i = 0; i < digits; i++) {
-        buf[digits - 1 - i] = (u8)(v % 10);
-        v = v / 10;
+static void move_qix(void)
+{
+    s16 nx,ny,i;
+    u8  bx,by;
+
+    qix_skip++;
+    if(qix_skip<(u8)QIX_SKIP) return;
+    qix_skip=0u;
+
+    nx=(s16)(qix_x[qix_npts-1]+qix_vx);
+    ny=(s16)(qix_y[qix_npts-1]+qix_vy);
+
+    bx=0u; by=0u;
+    /* Bounce off border pixels */
+    if(nx<=(s16)BDR_L||nx>=(s16)BDR_R) bx=1u;
+    if(ny<=(s16)BDR_T||ny>=(s16)BDR_B) by=1u;
+    /* Bounce off filled regions and stix (tile level) */
+    {
+        s16 ntx=PX_TO_TX(nx), nty=PX_TO_TY(ny);
+        s16 ctx=PX_TO_TX(qix_x[qix_npts-1]), cty=PX_TO_TY(qix_y[qix_npts-1]);
+        if(!bx && (tmap_safe(ntx,cty)||stix_tmap[cty][ntx])) bx=1u;
+        if(!by && (tmap_safe(ctx,nty)||stix_tmap[nty][ctx])) by=1u;
+        if(!bx&&!by&&(tmap_safe(ntx,nty)||stix_tmap[nty][ntx])){bx=1u;by=1u;}
     }
-    for (i = 0; i < digits; i++) {
-        PrintString(SCR_1_PLANE, 1, x + i, y,
-                    buf[i] == 0 ? "0" :
-                    buf[i] == 1 ? "1" :
-                    buf[i] == 2 ? "2" :
-                    buf[i] == 3 ? "3" :
-                    buf[i] == 4 ? "4" :
-                    buf[i] == 5 ? "5" :
-                    buf[i] == 6 ? "6" :
-                    buf[i] == 7 ? "7" :
-                    buf[i] == 8 ? "8" : "9");
+
+    if(bx){
+        qix_vx=(s16)(-qix_vx); nx=(s16)(qix_x[qix_npts-1]+qix_vx);
+        if(rnd()&1u){s16 v=(s16)(qix_vy+((rnd()&1u)?1:-1));if(v==0)v=1;if(v>3)v=3;if(v<-3)v=-3;qix_vy=v;}
+    }
+    if(by){qix_vy=(s16)(-qix_vy);ny=(s16)(qix_y[qix_npts-1]+qix_vy);}
+    if(nx<(s16)INT_X1)nx=(s16)INT_X1; if(nx>(s16)INT_X2)nx=(s16)INT_X2;
+    if(ny<(s16)INT_Y1)ny=(s16)INT_Y1; if(ny>(s16)INT_Y2)ny=(s16)INT_Y2;
+
+    qix_erase();
+    if(qix_npts<(u8)(QIX_SEGS+1)) qix_npts++;
+    for(i=0;i<(s16)(qix_npts-1);i++){qix_x[i]=qix_x[i+1];qix_y[i]=qix_y[i+1];}
+    qix_x[qix_npts-1]=nx; qix_y[qix_npts-1]=ny;
+    qix_draw();
+
+    if((rnd()&0x1Fu)==0u){s16 v=(s16)(qix_vx+(s16)((rnd()&3u)-1u));if(v==0)v=1;if(v>3)v=3;if(v<-3)v=-3;qix_vx=v;}
+    if((rnd()&0x1Fu)==1u){s16 v=(s16)(qix_vy+(s16)((rnd()&3u)-1u));if(v==0)v=1;if(v>3)v=3;if(v<-3)v=-3;qix_vy=v;}
+}
+
+/* ============================================================
+ * Player stix path
+ * ============================================================ */
+
+static s16 stix_x[MAX_STIX];
+static s16 stix_y[MAX_STIX];
+static u16 stix_len;
+
+/* ============================================================
+ * Chasers
+ * ============================================================ */
+static s16 ch_px[MAX_CHASERS], ch_py[MAX_CHASERS];
+static u8  ch_active[MAX_CHASERS];
+static u8  ch_frame[MAX_CHASERS], ch_anim[MAX_CHASERS], ch_tick[MAX_CHASERS];
+
+/* ============================================================
+ * Global
+ * ============================================================ */
+static u8  game_state;
+static u16 state_timer;
+static u8  fill_color;
+static u16 frame_count;
+static u8  snd_mode;
+static u16 snd_tick;
+
+/* Fill stack */
+#define FSTK 400
+static s16 fstk_tx[FSTK], fstk_ty[FSTK];
+static u8  fill_vis[FB_ROWS][FB_COLS];
+
+/* ============================================================
+ * Palettes (called every frame)
+ * ============================================================ */
+static void init_palettes(void)
+{
+    BG_COL=0x80;
+    SetBackgroundColour(NGPC_RGB(0,0,0));
+
+    /* SCR_1 pal 0: fb line drawing: black, dim, bright, mid */
+    SetPalette(SCR_1_PLANE,0, NGPC_RGB(0,0,0),NGPC_RGB(7,7,7),NGPC_RGB(15,15,15),NGPC_RGB(0,10,15));
+
+    /* SCR_1 pals 1-8: fill colours */
+    SetPalette(SCR_1_PLANE,1, NGPC_RGB(0,0,0),NGPC_RGB(10,0,10),NGPC_RGB(14,0,14),NGPC_RGB(15,8,15));
+    SetPalette(SCR_1_PLANE,2, NGPC_RGB(0,0,0),NGPC_RGB(13,7,0), NGPC_RGB(15,11,0),NGPC_RGB(15,15,5));
+    SetPalette(SCR_1_PLANE,3, NGPC_RGB(0,0,0),NGPC_RGB(0,8,9),  NGPC_RGB(0,13,12),NGPC_RGB(7,15,15));
+    SetPalette(SCR_1_PLANE,4, NGPC_RGB(0,0,0),NGPC_RGB(4,12,0), NGPC_RGB(8,15,0), NGPC_RGB(13,15,7));
+    SetPalette(SCR_1_PLANE,5, NGPC_RGB(0,0,0),NGPC_RGB(0,4,13), NGPC_RGB(2,9,15), NGPC_RGB(9,14,15));
+    SetPalette(SCR_1_PLANE,6, NGPC_RGB(0,0,0),NGPC_RGB(13,2,5), NGPC_RGB(15,5,9), NGPC_RGB(15,11,14));
+    SetPalette(SCR_1_PLANE,7, NGPC_RGB(0,0,0),NGPC_RGB(11,9,0), NGPC_RGB(15,13,0),NGPC_RGB(15,15,7));
+    SetPalette(SCR_1_PLANE,8, NGPC_RGB(0,0,0),NGPC_RGB(7,3,14), NGPC_RGB(11,6,15),NGPC_RGB(14,11,15));
+
+    /* SCR_2 pal 0: HUD text white */
+    SetPalette(SCR_2_PLANE,0, NGPC_RGB(0,0,0),NGPC_RGB(15,15,15),NGPC_RGB(12,12,0),NGPC_RGB(0,12,15));
+
+    /* Sprite pal 0: player (blue/white) */
+    SetPalette(SPRITE_PLANE,0, NGPC_RGB(0,0,0),NGPC_RGB(0,8,15),NGPC_RGB(5,13,15),NGPC_RGB(15,15,15));
+    /* Sprite pal 1: chaser (red/orange) */
+    SetPalette(SPRITE_PLANE,1, NGPC_RGB(0,0,0),NGPC_RGB(15,3,0),NGPC_RGB(15,10,0),NGPC_RGB(15,15,6));
+}
+
+/* ============================================================
+ * Sound
+ * ============================================================ */
+static void play_sound(u8 m)
+{
+    snd_mode=m; snd_tick=0u;
+    if(m==0u){REG_SND_CTRL1=0;REG_SND_CTRL2=0;}
+}
+
+static void update_sound(void)
+{
+    static const u16 fan[8]={0x120u,0x160u,0x1A0u,0x1E0u,0x220u,0x2A0u,0x320u,0x3A0u};
+    u16 st,ba,fr;
+    snd_tick++;
+    if(snd_mode==1u){st=(u16)(snd_tick>>3);if(st<8u){REG_SND_FREQ1=fan[st];REG_SND_CTRL1=0x83u;}else{REG_SND_CTRL1=0;snd_mode=0u;}}
+    else if(snd_mode==2u){REG_SND_FREQ1=(u16)(0x060u+(snd_tick&0x0Fu));REG_SND_CTRL1=0x81u;}
+    else if(snd_mode==3u){ba=(u16)(0x100u+(snd_tick<<2));if(snd_tick<40u){REG_SND_FREQ1=ba;REG_SND_FREQ2=(u16)(ba+0x50u);REG_SND_CTRL1=0x83u;REG_SND_CTRL2=0x82u;}else{REG_SND_CTRL1=0;REG_SND_CTRL2=0;snd_mode=0u;}}
+    else if(snd_mode==4u){if(snd_tick<50u){fr=(u16)(0x380u-(snd_tick<<2));REG_SND_FREQ1=fr;REG_SND_CTRL1=0x83u;}else{REG_SND_CTRL1=0;snd_mode=0u;}}
+}
+
+/* ============================================================
+ * Chasers
+ * ============================================================ */
+static u8 num_chasers(u8 lv){if(lv<=1u)return 0u;if(lv<=3u)return 2u;if(lv<=6u)return 3u;return 4u;}
+
+static void spawn_chasers(void)
+{
+    u8 i,nc=num_chasers(level);
+    for(i=0;i<MAX_CHASERS;i++){
+        if(i<nc){
+            ch_active[i]=1u;
+            switch(i&3u){
+                case 0: ch_px[i]=(s16)(BDR_L+20); ch_py[i]=BDR_T; break;
+                case 1: ch_px[i]=(s16)(BDR_R-20); ch_py[i]=BDR_B; break;
+                case 2: ch_px[i]=BDR_L; ch_py[i]=(s16)(BDR_T+20); break;
+                default:ch_px[i]=BDR_R; ch_py[i]=(s16)(BDR_B-20); break;
+            }
+        } else { ch_active[i]=0u; }
+        ch_frame[i]=0u; ch_anim[i]=0u; ch_tick[i]=0u;
     }
 }
 
-void update_hud(void)
+static void move_chasers(void)
 {
-    draw_number(6, 0, score, 7);
-    draw_number(17, 0, hiscore, 6);
-    draw_number(6, 1, (u32)player_lives, 2);
-    draw_number(14, 1, (u32)player_power, 1);
-    draw_number(20, 1, (u32)current_level, 2);
+    u8  i, rate=(u8)(7u-(level>6u?4u:level>3u?3u:level>1u?2u:1u));
+    for(i=0;i<MAX_CHASERS;i++){
+        s16 dtx,dty,ntx,nty,tvx,tvy;
+        u8  t,moved;
+        if(!ch_active[i]) continue;
+        ch_anim[i]++; if(ch_anim[i]>=8u){ch_anim[i]=0u;ch_frame[i]=(u8)((ch_frame[i]+1u)&3u);}
+        ch_tick[i]++; if(ch_tick[i]<rate) continue; ch_tick[i]=0u;
+        dtx=(s16)(pl_px-ch_px[i]); dty=(s16)(pl_py-ch_py[i]);
+        moved=0u;
+        for(t=0;t<4u&&!moved;t++){
+            tvx=0;tvy=0;
+            if(t==0u){if(sabs(dtx)>=sabs(dty))tvx=(dtx>0)?1:-1;else tvy=(dty>0)?1:-1;}
+            else if(t==1u){if(sabs(dtx)<sabs(dty))tvx=(dtx>0)?1:-1;else tvy=(dty>0)?1:-1;}
+            else{if(rnd()&1u)tvx=(rnd()&1u)?1:-1;else tvy=(rnd()&1u)?1:-1;}
+            ntx=(s16)(ch_px[i]+tvx); nty=(s16)(ch_py[i]+tvy);
+            if(px_walkable(ntx,nty)){ch_px[i]=ntx;ch_py[i]=nty;moved=1u;}
+        }
+    }
+}
+
+static u8 ch_hits_player(void)
+{
+    u8 i;
+    for(i=0;i<MAX_CHASERS;i++){
+        if(!ch_active[i]) continue;
+        if(sabs((s16)(ch_px[i]-pl_px))<=2&&sabs((s16)(ch_py[i]-pl_py))<=2) return 1u;
+    }
+    return 0u;
+}
+
+static u8 ch_on_stix(void)
+{
+    u8 i; u16 j;
+    for(i=0;i<MAX_CHASERS;i++){
+        if(!ch_active[i]) continue;
+        for(j=0;j<stix_len;j++)
+            if(sabs((s16)(ch_px[i]-stix_x[j]))<=1&&sabs((s16)(ch_py[i]-stix_y[j]))<=1) return 1u;
+    }
+    return 0u;
+}
+
+/* ============================================================
+ * Stix
+ * ============================================================ */
+static void stix_clear_tmap(void)
+{
+    u8 tx,ty;
+    for(ty=0;ty<FB_ROWS;ty++) for(tx=0;tx<FB_COLS;tx++) stix_tmap[ty][tx]=0u;
+}
+
+static void start_stix(void)
+{
+    stix_clear_tmap();
+    stix_x[0]=pl_px; stix_y[0]=pl_py; stix_len=1u;
+}
+
+static void cancel_stix(void)
+{
+    u16 i;
+    for(i=0;i<stix_len;i++)
+        fb_putpx(stix_x[i],stix_y[i],COL_BLACK);
+    stix_clear_tmap();
+    stix_len=0u; pl_drawing=0u; play_sound(0);
+}
+
+static void extend_stix(s16 px, s16 py)
+{
+    if(stix_len>0u&&stix_x[stix_len-1]==px&&stix_y[stix_len-1]==py) return;
+    if(stix_len>=MAX_STIX){cancel_stix();return;}
+    stix_x[stix_len]=px; stix_y[stix_len]=py;
+    fb_putpx(px,py,(pl_drawing==1u)?(u8)COL_BRIGHT:(u8)COL_MID);
+    stix_len++;
+}
+
+static u8 stix_closed(void)
+{
+    s16 hx,hy;
+    if(stix_len<4u) return 0u;
+    hx=stix_x[stix_len-1]; hy=stix_y[stix_len-1];
+    /* Closed if head landed on border or a different walkable pixel from start */
+    if(px_on_border(hx,hy)&&!(hx==stix_x[0]&&hy==stix_y[0])) return 1u;
+    return 0u;
+}
+
+/* ============================================================
+ * Fill
+ * ============================================================ */
+static u8 region_has_qix(s16 stx, s16 sty)
+{
+    u16 top=0u,head=0u;
+    u8  fi,fj,d;
+    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
+    for(fi=0;fi<FB_ROWS;fi++) for(fj=0;fj<FB_COLS;fj++) fill_vis[fi][fj]=0u;
+    if(tmap_safe(stx,sty)) return 0u;
+    fstk_tx[top]=stx;fstk_ty[top]=sty;top++;fill_vis[sty][stx]=1u;
+    while(head<top){
+        s16 cx=fstk_tx[head],cy=fstk_ty[head];head++;
+        {u8 qi;for(qi=0;qi<qix_npts;qi++)
+            if(PX_TO_TX(qix_x[qi])==cx&&PX_TO_TY(qix_y[qi])==cy) return 1u;}
+        for(d=0;d<4u;d++){
+            s16 nx2=(s16)(cx+dx[d]),ny2=(s16)(cy+dy[d]);
+            if(nx2<0||nx2>=(s16)FB_COLS||ny2<0||ny2>=(s16)FB_ROWS) continue;
+            if(fill_vis[ny2][nx2]) continue;
+            if(tmap_safe(nx2,ny2)) continue;
+            if(top<(u16)FSTK){fstk_tx[top]=nx2;fstk_ty[top]=ny2;fill_vis[ny2][nx2]=1u;top++;}
+        }
+    }
+    return 0u;
+}
+
+static void flood_fill(s16 stx, s16 sty, u8 cidx)
+{
+    u16 top=0u,head=0u;
+    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
+    u8  d,pal=(u8)(1u+(cidx&7u));
+    if(tmap_safe(stx,sty)) return;
+    fstk_tx[top]=stx;fstk_ty[top]=sty;top++;
+    while(head<top){
+        s16 cx=fstk_tx[head],cy=fstk_ty[head];head++;
+        if(tmap_safe(cx,cy)) continue;
+        tmap[cy][cx]=(u8)(2u+cidx);
+        fb_fill_tile((u8)cx,(u8)cy,2u);
+        fb_set_fill_pal((u8)cx,(u8)cy,pal);
+        claimed_tiles++;
+        for(d=0;d<4u;d++){
+            s16 nx2=(s16)(cx+dx[d]),ny2=(s16)(cy+dy[d]);
+            if(nx2<0||nx2>=(s16)FB_COLS||ny2<0||ny2>=(s16)FB_ROWS) continue;
+            if(tmap_safe(nx2,ny2)) continue;
+            if(top<(u16)FSTK){fstk_tx[top]=nx2;fstk_ty[top]=ny2;top++;}
+        }
+    }
+}
+
+static void do_fill(u8 slow)
+{
+    u16 i,before,filled;
+    u32 pts;
+    u8  d,found=0u;
+    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
+
+    /* Mark stix tiles safe */
+    for(i=0;i<stix_len;i++){
+        s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
+        if(!tmap_safe(tx,ty)){
+            tmap[ty][tx]=(u8)(2u+fill_color);
+            fb_fill_tile((u8)tx,(u8)ty,2u);
+            fb_set_fill_pal((u8)tx,(u8)ty,(u8)(1u+(fill_color&7u)));
+            claimed_tiles++;
+        }
+    }
+
+    /* Seed flood fill from neighbours of every stix tile */
+    for(i=0;i<stix_len&&!found;i++){
+        s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
+        for(d=0;d<4u;d++){
+            s16 sx=(s16)(tx+dx[d]),sy=(s16)(ty+dy[d]);
+            if(sx<0||sx>=(s16)FB_COLS||sy<0||sy>=(s16)FB_ROWS) continue;
+            if(tmap_safe(sx,sy)) continue;
+            if(!region_has_qix(sx,sy)){
+                before=claimed_tiles;
+                flood_fill(sx,sy,fill_color);
+                filled=(u16)(claimed_tiles-before);
+                pts=(u32)filled*(slow?2u:1u)*(u32)(level+1u);
+                pl_score+=pts;
+                fill_color=(u8)((fill_color+1u)&7u);
+                play_sound(3);
+                found=1u;
+                break;
+            }
+        }
+    }
+
+    stix_clear_tmap();
+    stix_len=0u; pl_drawing=0u;
+    draw_border();
+    redraw_fill_edges();
+    draw_hud();
+}
+
+/* ============================================================
+ * Sprites
+ * ============================================================ */
+static void draw_player_spr(void)
+{
+    static const u16 sf[4]={TILE_SPARK_F1,TILE_SPARK_F2,TILE_SPARK_F3,TILE_SPARK_F4};
+    u8 sx=(u8)((s16)(pl_px-4));
+    u8 sy=(u8)((s16)(pl_py+16-4));  /* +16 for 2 HUD tile rows */
+    SetSprite(0,(u16)(sf[pl_frame]),0,sx,sy,0);
+}
+
+static void draw_chasers_spr(void)
+{
+    static const u16 hf[4]={TILE_HSPARK_F1,TILE_HSPARK_F2,TILE_HSPARK_F3,TILE_HSPARK_F4};
+    u8 i;
+    for(i=0;i<MAX_CHASERS;i++){
+        if(!ch_active[i]){UnsetSprite((u8)(1u+i));continue;}
+        SetSprite((u8)(1u+i),(u16)(hf[ch_frame[i]]),0,
+            (u8)((s16)(ch_px[i]-4)),
+            (u8)((s16)(ch_py[i]+16-4)),1);
+    }
+}
+
+/* ============================================================
+ * Level init
+ * ============================================================ */
+/* Call ONCE at startup only - loads font and installs sprite tiles */
+static void first_time_tile_init(void)
+{
+    u8   r;
+    u16 *t0;
+    /* Load system font into TILE_RAM (0xa000) */
+    SysSetSystemFont();
+    /* Install our sprite tiles into SPRITE_RAM (0x8800).
+     * Sprites use 0x8800+tile_id*8, separate from TILE_RAM.
+     * We write directly: tile 0 = TILE_SPARK_F1 etc. */
+    {
+        u16 i;
+        u16 *spr_ram = (u16*)0x8800;
+        for(i=0;i<(u16)(TILE_COUNT*8);i++) spr_ram[i]=qix_tiles[i];
+    }
+    /* Blank TILE_RAM tile 0 (font puts a glyph there, we need black for fb bg) */
+    t0 = TILE_RAM_BASE;
+    for(r=0;r<8u;r++) t0[r]=0u;
+}
+
+/* Called on level transitions - does NOT call SysSetSystemFont */
+static void reinstall_our_tiles(void)
+{
+    u8   r;
+    u16 *t0;
+    /* Reinstall sprite tiles into SPRITE_RAM */
+    {
+        u16 i;
+        u16 *spr_ram = (u16*)0x8800;
+        for(i=0;i<(u16)(TILE_COUNT*8);i++) spr_ram[i]=qix_tiles[i];
+    }
+    t0 = TILE_RAM_BASE;
+    for(r=0;r<8u;r++) t0[r]=0u;
+}
+
+static void screen_blank(void)
+{
+    u8 tx,ty;
+    for(ty=0;ty<19u;ty++)
+        for(tx=0;tx<20u;tx++){
+            PutTile(SCR_1_PLANE,0,tx,ty,0);
+            PutTile(SCR_2_PLANE,0,tx,ty,0);
+        }
+}
+
+static void init_level(void)
+{
+    u8  tx,ty;
+    s16 qvx,qvy;
+
+    reinstall_our_tiles();
+
+    /* Clear tile maps */
+    for(ty=0;ty<FB_ROWS;ty++) for(tx=0;tx<FB_COLS;tx++){tmap[ty][tx]=0u;stix_tmap[ty][tx]=0u;}
+
+    /* Border tiles = safe */
+    /* Border is visual only - tmap tracks filled regions, not border */
+
+    total_tiles=(u16)((FB_ROWS-2u)*(FB_COLS-2u));
+    claimed_tiles=0u; stix_len=0u;
+
+    /* Clear screen completely */
+    screen_blank();
+    {
+        u8 tx2, ty2;
+        for(ty2=2u;ty2<19u;ty2++)
+            for(tx2=0u;tx2<20u;tx2++)
+                PutTile(SCR_2_PLANE,0,tx2,ty2,0);
+    }
+    fb_clear();
+    fb_place_tiles();
+    draw_border();
+
+    /* Player: left border, mid height */
+    pl_px=(s16)BDR_R; pl_py=(s16)(FB_H/2);
+    pl_drawing=0u; pl_frame=0u; pl_anim=0u;
+    pl_dead_timer=0u; pl_gate=0u;
+
+    /* Qix: centre, random velocity */
+    qix_x[0]=(s16)(FB_W/2); qix_y[0]=(s16)(FB_H/2);
+    qix_npts=1u; qix_skip=0u;
+    qvx=(s16)((rnd()&1u)+2u); qvy=(s16)((rnd()&1u)+2u);
+    if(rnd()&1u)qvx=(s16)(-qvx); if(rnd()&1u)qvy=(s16)(-qvy);
+    qix_vx=qvx; qix_vy=qvy;
+
+    fill_color=(u8)(level&7u);
+    spawn_chasers();
+    draw_hud();
+    play_sound(1);
 }
 
 /* ============================================================
  * Title screen
  * ============================================================ */
-void title_screen(void)
+static void draw_title(void)
 {
-    u8 blink;
+    u8 tx2, ty2;
+    reinstall_our_tiles();
+    screen_blank();
+    /* Explicitly blank SCR_2 rows 2-18 so font chars don't show */
+    for(ty2=2u;ty2<19u;ty2++)
+        for(tx2=0u;tx2<20u;tx2++)
+            PutTile(SCR_2_PLANE,0,tx2,ty2,0);
+    fb_clear();
+    fb_place_tiles();
+    draw_border();
+    PrintString(SCR_2_PLANE,0,0,0,"QIX");
+}
 
-    ClearScreen(SCR_1_PLANE);
-    ClearScreen(SCR_2_PLANE);
+static void update_title(void)
+{
+    u8 joy=(u8)(JOYPAD&0x7Fu);
+    move_qix();
+    draw_border();
+    /* Refresh QIX text every 32 frames */
+    if((frame_count&0x1Fu)==0u) PrintString(SCR_2_PLANE,0,0,0,"QIX");
+    /* Blink PRESS START */
+    if(frame_count&0x18u) PrintString(SCR_2_PLANE,0,4,9,"PRESS START ");
+    else                  PrintString(SCR_2_PLANE,0,4,9,"            ");
+    if(joy&(J_A|J_B|J_OPTION)){
+        level=1u; pl_lives=PLAYER_LIVES; pl_score=0u;
+        game_state=STATE_LEVEL_IN; state_timer=90u;
+        init_level();
+    }
+}
 
-    /* Disable all sprites */
+/* ============================================================
+ * State updates
+ * ============================================================ */
+static void update_level_in(void)
+{
+    update_sound();
+    if(state_timer>0u){
+        state_timer--;
+        if(state_timer&8u) PrintNumber(SCR_2_PLANE,0,9,0,(u16)level,2);
+        else               PrintString(SCR_2_PLANE,0,9,0,"  ");
+    } else {
+        PrintString(SCR_2_PLANE,0,9,0,"  ");
+        game_state=STATE_PLAY;
+    }
+}
+
+static void update_dead(void)
+{
+    update_sound();
+    if(pl_dead_timer&4u) draw_player_spr(); else UnsetSprite(0);
+    if(pl_dead_timer>0u){
+        pl_dead_timer--;
+    } else {
+        if(pl_lives==0u){game_state=STATE_GAMEOVER;state_timer=200u;}
+        else{
+            cancel_stix();
+            /* Redraw open tiles black, keep fills */
+            {u8 tx2,ty2; for(ty2=0;ty2<FB_ROWS;ty2++) for(tx2=0;tx2<FB_COLS;tx2++) if(!tmap[ty2][tx2]) fb_clear_tile(tx2,ty2);}
+            draw_border(); redraw_fill_edges(); qix_draw();
+            pl_px=(s16)BDR_R; pl_py=(s16)(FB_H/2);
+            pl_drawing=0u; stix_len=0u;
+            game_state=STATE_LEVEL_IN; state_timer=50u; play_sound(1);
+        }
+    }
+}
+
+static void update_complete(void)
+{
+    update_sound();
+    if(state_timer>0u){state_timer--;}
+    else{
+        level=(u8)(level<MAX_LEVELS?level+1u:1u);
+        game_state=STATE_LEVEL_IN; state_timer=90u;
+        init_level();
+    }
+}
+
+static void update_gameover(void)
+{
+    u8 joy=(u8)(JOYPAD&0x7Fu);
+    if(state_timer>0u) state_timer--;
+    if(frame_count&0x10u) PrintString(SCR_2_PLANE,0,5,9,"GAME OVER");
+    else                  PrintString(SCR_2_PLANE,0,5,9,"         ");
+    if(state_timer==0u||(joy&(J_A|J_B))){
+        game_state=STATE_TITLE;
+        draw_title();
+    }
+}
+
+/* ============================================================
+ * Main play
+ * ============================================================ */
+static void update_play(void)
+{
+    u8  joy=(u8)(JOYPAD&0x7Fu);
+    u8  btn_a=(joy&J_A)?1u:0u;
+    u8  btn_b=(joy&J_B)?1u:0u;
+    u8  drawing=(u8)(btn_a|btn_b);
+    u8  slow=btn_a;
+    u8  moved=0u;
+    u8  on_bdr;
+    u8  in_open;
+    s16 npx=pl_px, npy=pl_py;
+    u16 pct;
+
+    pl_anim++; if(pl_anim>=6u){pl_anim=0u;pl_frame=(u8)((pl_frame+1u)&3u);}
+
+    /* Release draw buttons = cancel stix, no death */
+    if(!drawing && pl_drawing) cancel_stix();
+
+    /* Movement: no gate when not drawing, gate when drawing */
     {
-        u8 i;
-        for (i = 0; i < 64; i++) {
-            UnsetSprite(i);
-        }
-    }
-
-    /* Reset scroll */
-    ShiftScroll(SCR_1_PLANE, 0, 0);
-    ShiftScroll(SCR_2_PLANE, 0, 0);
-
-    SysSetSystemFont();
-    init_palettes();
-
-    /* Title text */
-    PrintString(SCR_1_PLANE, 1, 4, 3, "<SIDEWINDER>");
-    PrintString(SCR_1_PLANE, 1, 4, 5, "");
-    PrintString(SCR_1_PLANE, 1, 4, 6, " So!Kansai");
-
-    PrintString(SCR_1_PLANE, 1, 4, 10,"(c)2026");
-
-    blink = 0;
-    while (1) {
-        WaitVsync();
-        blink++;
-
-        /* Blink "PRESS A" */
-        if ((blink & 0x20) == 0) {
-            PrintString(SCR_1_PLANE, 1, 4, 14, "PRESS START");
+        u8 can_move;
+        if(!drawing) {
+            can_move = 1u; /* always responsive on border */
         } else {
-            PrintString(SCR_1_PLANE, 1, 4, 14, "           ");
+            pl_gate++;
+            {
+                u8 rate = btn_b ? 1u : 3u;
+                can_move = (pl_gate >= rate) ? 1u : 0u;
+                if(can_move) pl_gate = 0u;
+            }
+        }
+        if(can_move) {
+            if     (joy & J_UP)    { npy--; moved=1u; }
+            else if(joy & J_DOWN)  { npy++; moved=1u; }
+            else if(joy & J_LEFT)  { npx++; moved=1u; }
+            else if(joy & J_RIGHT) { npx--; moved=1u; }
+        }
+    }
+
+    /* Hard clamp to field */
+    if(npx < (s16)BDR_L) npx = (s16)BDR_L;
+    if(npx > (s16)BDR_R) npx = (s16)BDR_R;
+    if(npy < (s16)BDR_T) npy = (s16)BDR_T;
+    if(npy > (s16)BDR_B) npy = (s16)BDR_B;
+
+    if(moved) {
+        on_bdr  = px_on_border(npx, npy);
+        /* Open = inside border AND not in outermost tile ring AND not filled */
+        {
+            s16 itx=PX_TO_TX(npx), ity=PX_TO_TY(npy);
+            u8  in_bdr_tile=(u8)(itx==0||itx==(s16)(FB_COLS-1)||
+                                 ity==0||ity==(s16)(FB_ROWS-1));
+            in_open = (u8)(npx>=(s16)INT_X1 && npx<=(s16)INT_X2 &&
+                           npy>=(s16)INT_Y1 && npy<=(s16)INT_Y2 &&
+                           !in_bdr_tile && tmap[ity][itx]==0u);
         }
 
-        joy = JOYPAD & 0x7F;
-        if (joy & J_A ) {
-            break;
+        if(!drawing) {
+            /* Free movement: project move onto border rectangle */
+            {
+                s16 ex=npx, ey=npy;
+                /* Snap to nearest border edge based on current position */
+                if(pl_px==(s16)BDR_L||pl_px==(s16)BDR_R) ex=pl_px; /* on vert: only vert move */
+                if(pl_py==(s16)BDR_T||pl_py==(s16)BDR_B) ey=pl_py; /* on horiz: only horiz move */
+                /* Clamp to border bounds */
+                if(ex<(s16)BDR_L) ex=(s16)BDR_L;
+                if(ex>(s16)BDR_R) ex=(s16)BDR_R;
+                if(ey<(s16)BDR_T) ey=(s16)BDR_T;
+                if(ey>(s16)BDR_B) ey=(s16)BDR_B;
+                if(px_on_border(ex,ey)){ pl_px=ex; pl_py=ey; }
+            }
+
+        } else {
+            if(pl_drawing == 0u) {
+                /* Start drawing only from border pixel */
+                if(px_on_border(pl_px, pl_py)) {
+                    pl_drawing = slow ? 1u : 2u;
+                    start_stix();
+                    play_sound(2);
+                    /* Fall through to extend on this same frame */
+                }
+            }
+            if(pl_drawing > 0u) {
+                /* Drawing: extend into open space */
+                if(in_open) {
+                    pl_px=npx; pl_py=npy;
+                    extend_stix(pl_px, pl_py);
+                    /* Qix touches active stix = die */
+                    if(qix_near(pl_px, pl_py)) {
+                        cancel_stix();
+                        pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
+                        pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
+                    }
+                } else if(on_bdr && !(npx==stix_x[0] && npy==stix_y[0]) && stix_len>=3u) {
+                    /* Hit border at a different point = close and fill */
+                    pl_px=npx; pl_py=npy;
+                    do_fill(slow);
+                    pct=(total_tiles>0u)?(u16)(((u32)claimed_tiles*100u)/(u32)total_tiles):0u;
+                    if(pct>=(u16)FILL_TARGET){
+                        game_state=STATE_COMPLETE; state_timer=120u; play_sound(3);
+                    }
+                }
+                /* Else: move blocked by fill edge, stay put */
+            }
         }
     }
-}
 
-/* ============================================================
- * Game init
- * ============================================================ */
-void start_game(void)
-{
-    u8 i;
-
-    ClearScreen(SCR_1_PLANE);
-    ClearScreen(SCR_2_PLANE);
-
-    SysSetSystemFont();
-    init_palettes();
-    init_tiles();
-    init_starfield();
-
-    /* Player */
-    player_x = 20;
-    player_y = 68;
-    player_lives = 3;
-    player_power = 0;
-    player_speed = PLAYER_SPEED;
-    ship_frame = 0;
-    thrust_anim = 0;
-    fire_cooldown = 0;
-    invuln_timer = 0;
-
-    /* Score */
-    score = 0;
-
-    /* Bullets */
-    for (i = 0; i < MAX_BULLETS; i++) {
-        bullets[i].active = 0;
+    /* Qix kills player: touches player directly, OR touches active stix */
+    if(pl_drawing) {
+        /* Check if any qix point is near any stix pixel */
+        u8 qi, qhit=0u;
+        for(qi=0;qi<qix_npts&&!qhit;qi++){
+            u16 si;
+            for(si=0;si<stix_len&&!qhit;si++){
+                if(sabs((s16)(qix_x[qi]-stix_x[si]))<=2&&
+                   sabs((s16)(qix_y[qi]-stix_y[si]))<=2) qhit=1u;
+            }
+        }
+        if(qhit){
+            cancel_stix();
+            pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
+            pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
+        }
+    }
+    if(!pl_drawing && qix_near(pl_px, pl_py)) {
+        pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
+        pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
+    }
+    /* Chaser kills player */
+    if(ch_hits_player()) {
+        pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
+        pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
     }
 
-    /* Enemies */
-    for (i = 0; i < MAX_ENEMIES; i++) {
-        enemies[i].active = 0;
-    }
-
-    /* Explosions */
-    for (i = 0; i < MAX_EXPLOSIONS; i++) {
-        explosions[i].active = 0;
-    }
-
-    /* Powerups */
-    for (i = 0; i < MAX_POWERUPS; i++) {
-        powerups[i].active = 0;
-    }
-
-    /* Scrolling */
-    scroll_x = 0;
-    scroll_speed = 1;
-    bg_scroll_x = 0;
-
-    /* Level */
-    current_level = 1;
-    level_col = 0;
-    spawn_timer = 0;
-    spawn_index = 0;
-
-    /* Boss */
-    boss_active = 0;
-    boss_hp = 0;
-    boss_x = 0;
-    boss_y = 0;
-    boss_phase = 0;
-    boss_timer = 0;
-    boss_fire_cd = 0;
-    boss_hit_flash = 0;
-
-    /* HUD */
+    move_qix();
+    move_chasers();
+    update_sound();
+    draw_player_spr();
+    draw_chasers_spr();
     draw_hud();
-
-    game_state = STATE_PLAY;
-    frame_count = 0;
 }
+
 
 /* ============================================================
- * Start level
- * ============================================================ */
-void start_level(void)
-{
-    u8 i;
-
-//    init_palettes();
-//    init_tiles();
-//    init_starfield();
-
-    /* Enemies */
-    for (i = 0; i < MAX_ENEMIES; i++) {
-        enemies[i].active = 0;
-    }
-
-    /* Explosions */
-    for (i = 0; i < MAX_EXPLOSIONS; i++) {
-        explosions[i].active = 0;
-    }
-
-    /* Powerups */
-    for (i = 0; i < MAX_POWERUPS; i++) {
-        powerups[i].active = 0;
-    }
-
-    /* Scrolling */
-    scroll_x = 0;
-    scroll_speed = current_level;
-    bg_scroll_x = 0;
-
-    /* Level */
-    current_level = current_level + 1;
-    level_col = 0;
-    spawn_timer = 0;
-    spawn_index = 0;
-
-    /* Boss */
-    boss_active = 0;
-    boss_hp = 0;
-    boss_x = 0;
-    boss_y = 0;
-    boss_phase = 0;
-    boss_timer = 0;
-    boss_fire_cd = 0;
-    boss_hit_flash = 0;
-
-    /* HUD */
-    draw_hud();
-
-    game_state = STATE_PLAY;
-    frame_count = 0;
-}
-
-/* ============================================================
- * Player update
- * ============================================================ */
-void update_player(void)
-{
-    u8 moved_vert;
-
-    moved_vert = 0;
-
-    /* Movement */
-    if (joy & J_UP) {
-        if (player_y > PLAYER_YMIN) {
-            player_y -= player_speed;
-        }
-        moved_vert = 1;
-        ship_frame = 1; /* up tilt */
-    }
-    if (joy & J_DOWN) {
-        if (player_y < PLAYER_YMAX) {
-            player_y += player_speed;
-        }
-        moved_vert = 2;
-        ship_frame = 2; /* down tilt */
-    }
-    if (!moved_vert) {
-        ship_frame = 0; /* level */
-    }
-    if (joy & J_LEFT) {
-        if (player_x > PLAYER_XMIN) {
-            player_x -= player_speed;
-        }
-    }
-    if (joy & J_RIGHT) {
-        if (player_x < PLAYER_XMAX) {
-            player_x += player_speed;
-        }
-    }
-
-    /* Fire */
-    if (fire_cooldown > 0) {
-        fire_cooldown--;
-    }
-    if ((joy & J_A) && fire_cooldown == 0) {
-        fire_bullet();
-        fire_cooldown = 8;
-    }
-
-    /* Thrust animation */
-    thrust_anim++;
-
-    /* Invulnerability countdown */
-    if (invuln_timer > 0) {
-        invuln_timer--;
-    }
-}
-
-/* ============================================================
- * Fire bullet
- * ============================================================ */
-void fire_bullet(void)
-{
-    u8 i;
-    u8 count;
-
-    count = 0;
-    for (i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active && count <= player_power) {
-            bullets[i].x = player_x + 14;
-            bullets[i].y = player_y + 4;
-
-            /* Spread for double/triple */
-            if (player_power >= 1 && count == 1) {
-                bullets[i].y = player_y;
-            }
-            if (player_power >= 2 && count == 2) {
-                bullets[i].y = player_y + 8;
-            }
-
-            bullets[i].active = 1;
-            count++;
-
-            if (count > player_power) {
-                break;
-            }
-        }
-    }
-}
-
-/* ============================================================
- * Bullet update
- * ============================================================ */
-void update_bullets(void)
-{
-    u8 i;
-
-    for (i = 0; i < MAX_BULLETS; i++) {
-        if (bullets[i].active) {
-            bullets[i].x += BULLET_SPEED;
-            if (bullets[i].x > SCRN_W) {
-                bullets[i].active = 0;
-                UnsetSprite(SPR_BULLET_BASE + i);
-            } else {
-                SetSprite(SPR_BULLET_BASE + i, TILE_BULLET, 0,
-                          (u8)bullets[i].x, (u8)bullets[i].y, 2);
-            }
-        }
-    }
-}
-
-/* ============================================================
- * Enemy management
- * ============================================================ */
-void spawn_enemy(u8 type, s16 x, s16 y)
-{
-    u8 i;
-
-    for (i = 0; i < MAX_ENEMIES; i++) {
-        if (!enemies[i].active) {
-            enemies[i].x = x;
-            enemies[i].y = y;
-            enemies[i].type = type;
-            enemies[i].active = 1;
-            enemies[i].timer = 0;
-            enemies[i].vx = -ENEMY_SPEED;
-            enemies[i].vy = 0;
-
-            /* HP by type */
-            if (type == 0) {
-                enemies[i].hp = 1;
-            } else if (type == 1) {
-                enemies[i].hp = 1;
-            } else {
-                enemies[i].hp = 2;
-            }
-            break;
-        }
-    }
-}
-
-void update_enemies(void)
-{
-    u8 i;
-    u8 tile;
-
-    for (i = 0; i < MAX_ENEMIES; i++) {
-        if (!enemies[i].active) {
-            UnsetSprite(SPR_ENEMY_BASE + i);
-            continue;
-        }
-
-        enemies[i].timer++;
-
-        /* Movement patterns by type */
-        switch (enemies[i].type) {
-        case 0: /* grunt - straight left */
-            enemies[i].x -= 1;
-            break;
-
-        case 1: /* wave - sine pattern */
-            enemies[i].x -= 1;
-            /* Approximate sine with a simple back-and-forth */
-            if ((enemies[i].timer & 0x1F) < 16) {
-                enemies[i].y += 1;
-            } else {
-                enemies[i].y -= 1;
-            }
-            break;
-
-        case 2: /* dive - aims at player */
-            enemies[i].x -= 1;
-            if (enemies[i].y < player_y) {
-                enemies[i].y += 1;
-            } else if (enemies[i].y > player_y) {
-                enemies[i].y -= 1;
-            }
-            break;
-        }
-
-        /* Off-screen removal */
-        if (enemies[i].x < -8) {
-            enemies[i].active = 0;
-            UnsetSprite(SPR_ENEMY_BASE + i);
-            continue;
-        }
-
-        /* Clamp to screen */
-        if (enemies[i].y < 8) enemies[i].y = 8;
-        if (enemies[i].y > 140) enemies[i].y = 140;
-
-        /* Select tile by type */
-        if (enemies[i].type == 0) {
-            tile = TILE_ENEMY_GRUNT;
-        } else if (enemies[i].type == 1) {
-            tile = TILE_ENEMY_WAVE;
-        } else {
-            tile = TILE_ENEMY_DIVE;
-        }
-
-        SetSprite(SPR_ENEMY_BASE + i, tile, 0,
-                  (u8)enemies[i].x, (u8)enemies[i].y, 3);
-    }
-}
-
-/* ============================================================
- * Explosions
- * ============================================================ */
-void spawn_explosion(s16 x, s16 y)
-{
-    u8 i;
-
-    for (i = 0; i < MAX_EXPLOSIONS; i++) {
-        if (!explosions[i].active) {
-            explosions[i].x = x;
-            explosions[i].y = y;
-            explosions[i].frame = 0;
-            explosions[i].timer = 0;
-            explosions[i].active = 1;
-            break;
-        }
-    }
-}
-
-void update_explosions(void)
-{
-    u8 i;
-    u8 tile;
-
-    for (i = 0; i < MAX_EXPLOSIONS; i++) {
-        if (!explosions[i].active) {
-            UnsetSprite(SPR_EXPL_BASE + i);
-            continue;
-        }
-
-        explosions[i].timer++;
-        if (explosions[i].timer >= EXPL_TICKS) {
-            explosions[i].timer = 0;
-            explosions[i].frame++;
-            if (explosions[i].frame >= EXPL_FRAMES) {
-                explosions[i].active = 0;
-                UnsetSprite(SPR_EXPL_BASE + i);
-                continue;
-            }
-        }
-
-        tile = TILE_EXPLOSION_F1 + explosions[i].frame;
-        SetSprite(SPR_EXPL_BASE + i, tile, 0,
-                  (u8)explosions[i].x, (u8)explosions[i].y, 1);
-    }
-}
-
-/* ============================================================
- * Powerups
- * ============================================================ */
-void spawn_powerup(s16 x, s16 y, u8 type)
-{
-    u8 i;
-
-    for (i = 0; i < MAX_POWERUPS; i++) {
-        if (!powerups[i].active) {
-            powerups[i].x = x;
-            powerups[i].y = y;
-            powerups[i].type = type;
-            powerups[i].active = 1;
-            break;
-        }
-    }
-}
-
-void update_powerups(void)
-{
-    u8 i;
-
-    for (i = 0; i < MAX_POWERUPS; i++) {
-        if (!powerups[i].active) {
-            UnsetSprite(SPR_POWER_BASE + i);
-            continue;
-        }
-
-        powerups[i].x -= POWERUP_SPEED;
-        if (powerups[i].x < -8) {
-            powerups[i].active = 0;
-            UnsetSprite(SPR_POWER_BASE + i);
-            continue;
-        }
-
-        SetSprite(SPR_POWER_BASE + i, TILE_POWERUP, 0,
-                  (u8)powerups[i].x, (u8)powerups[i].y, 4);
-    }
-}
-
-/* ============================================================
- * Collision detection
- * ============================================================ */
-void check_collisions(void)
-{
-    u8 i, j;
-    s16 dx, dy;
-
-    /* Bullet vs enemy */
-    for (i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active) continue;
-        for (j = 0; j < MAX_ENEMIES; j++) {
-            if (!enemies[j].active) continue;
-
-            dx = bullets[i].x - enemies[j].x;
-            dy = bullets[i].y - enemies[j].y;
-            if (dx < 0) dx = -dx;
-            if (dy < 0) dy = -dy;
-
-            if (dx < 8 && dy < 8) {
-                /* Hit! */
-                bullets[i].active = 0;
-                UnsetSprite(SPR_BULLET_BASE + i);
-
-                enemies[j].hp--;
-                if (enemies[j].hp == 0) {
-                    spawn_explosion(enemies[j].x, enemies[j].y);
-                    enemies[j].active = 0;
-                    UnsetSprite(SPR_ENEMY_BASE + j);
-
-                    /* Score by enemy type */
-                    if (enemies[j].type == 0) {
-                        score += 100;
-                    } else if (enemies[j].type == 1) {
-                        score += 200;
-                    } else {
-                        score += 300;
-                    }
-
-                    /* Maybe drop powerup */
-                    if (enemies[j].type == 2) {
-                        spawn_powerup(enemies[j].x, enemies[j].y,
-                                      (u8)(frame_count % 3));
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    /* Player vs enemy */
-    if (invuln_timer == 0) {
-        for (j = 0; j < MAX_ENEMIES; j++) {
-            if (!enemies[j].active) continue;
-
-            dx = player_x + 8 - enemies[j].x;
-            dy = player_y + 4 - enemies[j].y;
-            if (dx < 0) dx = -dx;
-            if (dy < 0) dy = -dy;
-
-            if (dx < 10 && dy < 8) {
-                kill_player();
-                spawn_explosion(enemies[j].x, enemies[j].y);
-                enemies[j].active = 0;
-                UnsetSprite(SPR_ENEMY_BASE + j);
-                break;
-            }
-        }
-    }
-
-    /* Player vs powerup */
-    for (i = 0; i < MAX_POWERUPS; i++) {
-        if (!powerups[i].active) continue;
-
-        dx = player_x + 8 - powerups[i].x;
-        dy = player_y + 4 - powerups[i].y;
-        if (dx < 0) dx = -dx;
-        if (dy < 0) dy = -dy;
-
-        if (dx < 10 && dy < 8) {
-            /* Collect powerup */
-            if (powerups[i].type == 0) {
-                /* Speed */
-                if (player_speed < 4) player_speed++;
-            } else {
-                /* Weapon upgrade */
-                if (player_power < 2) player_power++;
-            }
-            score += 50;
-            powerups[i].active = 0;
-            UnsetSprite(SPR_POWER_BASE + i);
-        }
-    }
-}
-
-/* ============================================================
- * Player death
- * ============================================================ */
-void kill_player(void)
-{
-    spawn_explosion(player_x + 4, player_y + 4);
-    player_lives--;
-    player_power = 0;
-    player_speed = PLAYER_SPEED;
-    invuln_timer = 90; /* 1.5 seconds at 60fps */
-
-    if (player_lives == 0) {
-        game_state = STATE_DEAD;
-    } else {
-        /* Reset position */
-        player_x = 20;
-        player_y = 68;
-    }
-}
-
-/* ============================================================
- * Draw ship (4 sprites for 2x2 tile, plus thrust)
- * ============================================================ */
-void draw_ship(void)
-{
-    u16 base_tile;
-    u8 visible;
-
-    /* Flash when invulnerable */
-    visible = 1;
-    if (invuln_timer > 0 && (frame_count & 0x04)) {
-        visible = 0;
-    }
-
-    /* Select frame */
-    if (ship_frame == 1) {
-        base_tile = SHIP_TILE_UP;
-    } else if (ship_frame == 2) {
-        base_tile = SHIP_TILE_DOWN;
-    } else {
-        base_tile = SHIP_TILE_LEVEL;
-    }
-
-    if (visible) {
-        /* Top-left */
-        SetSprite(SPR_SHIP_TL, base_tile, 1, (u8)player_x, (u8)player_y, 0);
-        /* Top-right (chained) */
-        SetSprite(SPR_SHIP_TR, base_tile + 1, 0, (u8)(player_x + 8), (u8)player_y, 0);
-        /* Bottom-left (chained) */
-        SetSprite(SPR_SHIP_BL, base_tile + 2, 0, (u8)player_x, (u8)(player_y + 8), 0);
-        /* Bottom-right (chained) */
-        SetSprite(SPR_SHIP_BR, base_tile + 3, 1, (u8)(player_x + 8), (u8)(player_y + 8), 0);
-
-        /* Thrust flame */
-        if ((thrust_anim & 0x04) != 0) {
-            SetSprite(SPR_THRUST, TILE_THRUST_F1, 0, (u8)(player_x - 6), (u8)(player_y + 1), 1);
-        } else {
-            SetSprite(SPR_THRUST, TILE_THRUST_F2, 0, (u8)(player_x - 8), (u8)(player_y + 1), 1);
-        }
-    } else {
-        UnsetSprite(SPR_SHIP_TL);
-        UnsetSprite(SPR_SHIP_TR);
-        UnsetSprite(SPR_SHIP_BL);
-        UnsetSprite(SPR_SHIP_BR);
-        UnsetSprite(SPR_THRUST);
-    }
-}
-
-/* ============================================================
- * Level scrolling and terrain
- * ============================================================ */
-void scroll_level(void)
-{
-    u8 new_col;
-    u8 terrain;
-    u8 top_h, bot_h;
-    u8 y;
-
-    /* Auto-scroll */
-    scroll_x += scroll_speed;
-    bg_scroll_x += 1; /* slower parallax */
-
-    ShiftScroll(SCR_1_PLANE, (s16)scroll_x, 0);
-    ShiftScroll(SCR_2_PLANE, (s16)(bg_scroll_x >> 1), 0);
-
-    /* Draw new terrain column every 8 pixels */
-    if ((scroll_x & 0x07) == 0) {
-        new_col = (u8)((scroll_x >> 3) + TILE_W) & 0x1F; /* wrap in 32-col map */
-        level_col = (scroll_x >> 3);
-
-        if (level_col < LEVEL_COLS) {
-            terrain = level1_terrain[level_col];
-        } else {
-            terrain = 0;
-        }
-
-        top_h = terrain & 0x0F;
-        bot_h = (terrain >> 4) & 0x0F;
-
-        /* Draw column: HUD in rows 0-1, playfield rows 2-18 */
-        for (y = 2; y < TILE_H; y++) {
-            if (y - 2 < top_h) {
-                /* Top wall */
-                if (y - 2 == top_h - 1) {
-                    PutTile(SCR_1_PLANE, 0, new_col, y, TILE_WALL_TOP);
-                } else {
-                    PutTile(SCR_1_PLANE, 0, new_col, y, TILE_WALL_SOLID);
-                }
-            } else if ((u8)(TILE_H - 1 - y) < bot_h) {
-                /* Bottom wall */
-                if ((u8)(TILE_H - 1 - y) == bot_h - 1) {
-                    PutTile(SCR_1_PLANE, 0, new_col, y, TILE_WALL_BOTTOM);
-                } else {
-                    PutTile(SCR_1_PLANE, 0, new_col, y, TILE_WALL_SOLID);
-                }
-            } else {
-                /* Open space */
-                PutTile(SCR_1_PLANE, 0, new_col, y, TILE_WALL_OPEN);
-            }
-        }
-
-        /* Check enemy spawns */
-        while (level1_spawns[spawn_index].col <= level_col &&
-               level1_spawns[spawn_index].col != 255) {
-            if (level1_spawns[spawn_index].col == level_col) {
-                spawn_enemy(level1_spawns[spawn_index].type,
-                            SCRN_W + 8,
-                            (s16)level1_spawns[spawn_index].y);
-            }
-            spawn_index++;
-        }
-
-        /* Spawn boss when we reach BOSS_COL */
-        if (level_col == BOSS_COL && !boss_active) {
-            spawn_boss();
-        }
-    }
-
-    /* Stop scrolling during boss fight */
-    if (boss_active) {
-        scroll_speed = 0;
-    }
-}
-
-/* ============================================================
- * Boss - Station Defence Cannon
- * 3x3 tile sprite (9 hardware sprites), moves up/down,
- * fires at player. Uses enemy palette (pal 3).
- * ============================================================ */
-void spawn_boss(void)
-{
-    boss_active = 1;
-    boss_hp = BOSS_MAX_HP;
-    boss_x = SCRN_W - 4;
-    boss_y = 50;
-    boss_phase = 0;
-    boss_timer = 0;
-    boss_fire_cd = 60;
-    boss_hit_flash = 0;
-
-    PrintString(SCR_1_PLANE, 1, 6, 9, "WARNING");
-}
-
-void update_boss(void)
-{
-    u8 i;
-    s16 dx, dy;
-
-    if (!boss_active) return;
-
-    boss_timer++;
-
-    /* Clear warning text after 90 frames */
-    if (boss_timer == 90) {
-        PrintString(SCR_1_PLANE, 1, 6, 9, "       ");
-    }
-
-    /* Slide in from right */
-    if (boss_x > SCRN_W - 32) {
-        boss_x -= 1;
-        draw_boss();
-        return;
-    }
-
-    /* Movement: bob up and down */
-    if (boss_phase == 0) {
-        boss_y += 1;
-        if (boss_y > 100) boss_phase = 1;
-    } else {
-        boss_y -= 1;
-        if (boss_y < 20) boss_phase = 0;
-    }
-
-    /* Boss fires at player */
-    if (boss_fire_cd > 0) {
-        boss_fire_cd--;
-    } else {
-        /* Spawn an enemy bullet (reuse enemy slot as projectile) */
-        for (i = 0; i < MAX_ENEMIES; i++) {
-            if (!enemies[i].active) {
-                enemies[i].x = boss_x - 4;
-                enemies[i].y = boss_y + 12;
-                enemies[i].type = 0;
-                enemies[i].hp = 1;
-                enemies[i].active = 1;
-                enemies[i].timer = 0;
-                enemies[i].vx = -2;
-                enemies[i].vy = 0;
-                break;
-            }
-        }
-        boss_fire_cd = 45;
-    }
-
-    /* Hit flash countdown */
-    if (boss_hit_flash > 0) boss_hit_flash--;
-
-    /* Check bullet vs boss */
-    for (i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active) continue;
-
-        dx = bullets[i].x - boss_x;
-        dy = bullets[i].y - (boss_y + 12);
-        if (dx < 0) dx = -dx;
-        if (dy < 0) dy = -dy;
-
-        if (dx < 16 && dy < 16) {
-            bullets[i].active = 0;
-            UnsetSprite(SPR_BULLET_BASE + i);
-            boss_hp--;
-            boss_hit_flash = 4;
-            score += 10;
-
-            if (boss_hp == 0) {
-                /* Boss destroyed! */
-                spawn_explosion(boss_x, boss_y + 4);
-                spawn_explosion(boss_x + 8, boss_y + 12);
-                spawn_explosion(boss_x, boss_y + 20);
-                boss_active = 0;
-                score += 5000;
-
-                /* Hide boss sprites */
-                {
-                    u8 s;
-                    for (s = 0; s < BOSS_W * BOSS_H; s++) {
-                        UnsetSprite(SPR_BOSS_BASE + s);
-                    }
-                }
-
-                game_state = STATE_COMPLETE;
-                return;
-            }
-        }
-    }
-
-    /* Check player vs boss collision */
-    if (invuln_timer == 0) {
-        dx = player_x + 8 - (boss_x + 4);
-        dy = player_y + 4 - (boss_y + 12);
-        if (dx < 0) dx = -dx;
-        if (dy < 0) dy = -dy;
-
-        if (dx < 14 && dy < 16) {
-            kill_player();
-        }
-    }
-
-    draw_boss();
-}
-
-void draw_boss(void)
-{
-    u8 tx, ty, spr_idx;
-    u16 tile;
-    u8 pal;
-
-    if (!boss_active) return;
-
-    /* Boss is a 3x3 grid of enemy_dive tiles (gives a big diamond shape)
-       with grunt tiles on the edges for variety */
-    pal = (boss_hit_flash > 0) ? 2 : 3;
-
-    spr_idx = 0;
-    for (ty = 0; ty < BOSS_H; ty++) {
-        for (tx = 0; tx < BOSS_W; tx++) {
-            /* Center tile is dive (diamond), edges are grunt (circle) */
-            if (tx == 1 && ty == 1) {
-                tile = TILE_ENEMY_DIVE;
-            } else if (tx == 1 || ty == 1) {
-                tile = TILE_ENEMY_WAVE;
-            } else {
-                tile = TILE_ENEMY_GRUNT;
-            }
-
-            SetSprite(SPR_BOSS_BASE + spr_idx, tile, 0,
-                      (u8)(boss_x + tx * 8),
-                      (u8)(boss_y + ty * 8), pal);
-            spr_idx++;
-        }
-    }
-}
-
-void level_complete(void)
-{
-    u8 timer;
-
-    /* Hide boss sprites */
-    {
-        u8 s;
-        for (s = 0; s < BOSS_W * BOSS_H; s++) {
-            UnsetSprite(SPR_BOSS_BASE + s);
-        }
-    }
-
-    PrintString(SCR_1_PLANE, 1, 3, 8, "STAGE CLEAR!");
-    PrintString(SCR_1_PLANE, 1, 4, 10, "WELL DONE");
-
-    start_level();
-    timer = 0;
-    while (timer < 20) {
-        WaitVsync();
-        timer++;
-//        init_palettes();
-        update_hud();
-    }
-
-    /* Update high score */
-    if (score > hiscore) {
-        hiscore = score;
-    }
-}
-
-/* ============================================================
- * Game over screen
- * ============================================================ */
-void game_over_screen(void)
-{
-    u8 timer;
-
-    /* Update high score */
-    if (score > hiscore) {
-        hiscore = score;
-    }
-
-    PrintString(SCR_1_PLANE, 1, 5, 9, "GAME OVER");
-    timer = 0;
-
-    while (timer < 180) { /* 3 seconds */
-        WaitVsync();
-        timer++;
-    }
-
-    PrintString(SCR_1_PLANE, 1, 3, 12, "PRESS START");
-
-    while (1) {
-        WaitVsync();
-        joy = JOYPAD & 0x7F;
-        if (joy & (J_A | J_OPTION)) {
-            break;
-        }
-    }
-}
-
-/* ============================================================
- * Main entry point
+ * main()
  * ============================================================ */
 void main(void)
 {
     InitNGPC();
+    first_time_tile_init();  /* SysSetSystemFont called ONCE here only */
+    init_palettes();
+    screen_blank();
 
-    hiscore = 0;
+    REG_SND_CTRL1=0u; REG_SND_CTRL2=0u; snd_mode=0u;
+    game_state=STATE_TITLE;
+    level=1u; pl_lives=PLAYER_LIVES; pl_score=0u; frame_count=0u;
+    fill_color=0u; claimed_tiles=0u; total_tiles=1u;
 
-    while (1) {
-        /* Title screen */
-        title_screen();
+    /* Init tmap border for title Qix */
+    {
+        u8 tx,ty;
+        for(ty=0;ty<FB_ROWS;ty++) for(tx=0;tx<FB_COLS;tx++) tmap[ty][tx]=0u;
+        for(tx=0;tx<FB_COLS;tx++){tmap[0][tx]=1u;tmap[FB_ROWS-1][tx]=1u;}
+        for(ty=0;ty<FB_ROWS;ty++){tmap[ty][0]=1u;tmap[ty][FB_COLS-1]=1u;}
+    }
+    /* Init Qix for title */
+    {
+        s16 qvx=(s16)((rnd()&1u)+2u), qvy=(s16)((rnd()&1u)+2u);
+        if(rnd()&1u)qvx=(s16)(-qvx); if(rnd()&1u)qvy=(s16)(-qvy);
+        qix_x[0]=(s16)(FB_W/2); qix_y[0]=(s16)(FB_H/2);
+        qix_npts=1u; qix_skip=0u; qix_vx=qvx; qix_vy=qvy;
+    }
 
-        /* Start game */
-        start_game();
+    fb_place_tiles();
+    draw_border();
+    PrintString(SCR_2_PLANE,0,0,0,"QIX");
+    PrintString(SCR_2_PLANE,0,4,9,"PRESS START");
 
-        /* Game loop */
-        while (game_state == STATE_PLAY) {
-            WaitVsync();
-            frame_count++;
+    ENABLE_INTERRUPTS;
 
-            /* Read joypad */
-            joy = JOYPAD & 0x7F;
-            joy_edge = joy & ~joy_prev;
-            joy_prev = joy;
-            joy = JOYPAD & 0x7F;
-
-            /* Pause */
-            if (joy & J_OPTION) {
-                if (game_state == STATE_PLAY) {
-                    game_state = STATE_PAUSED;
-                    PrintString(SCR_1_PLANE, 1, 6, 9, "PAUSED");
-                    while (1) {
-                        WaitVsync();
-                        joy = JOYPAD & 0x7F;
-                        joy_edge = joy & ~joy_prev;
-                        joy_prev = joy;
-                        joy = JOYPAD & 0x7F;
-                        if (joy & J_OPTION) {
-                            PrintString(SCR_1_PLANE, 1, 6, 9, "      ");
-                            game_state = STATE_PLAY;
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            /* Re-set palettes each frame to prevent overwrite */
-            init_palettes();
-
-            /* Update game */
-            update_player();
-            update_bullets();
-            update_enemies();
-            update_explosions();
-            update_powerups();
-            check_collisions();
-            scroll_level();
-            update_boss();
-
-            /* Draw */
-            draw_ship();
-            update_hud();
-        }
-
-        /* Level complete or game over */
-        if (game_state == STATE_COMPLETE) {
-            level_complete();
-        } else {
-            game_over_screen();
+    for(;;){
+        WaitVblank();
+        frame_count++;
+        init_palettes();
+        switch(game_state){
+            case STATE_TITLE:    update_title();    break;
+            case STATE_LEVEL_IN: update_level_in(); break;
+            case STATE_PLAY:     update_play();     break;
+            case STATE_DEAD:     update_dead();     break;
+            case STATE_COMPLETE: update_complete(); break;
+            case STATE_GAMEOVER: update_gameover(); break;
+            default: game_state=STATE_TITLE; break;
         }
     }
 }

@@ -1,7 +1,6 @@
-# SIDEWINDER
+# QIX
 
-NGPC homebrew side-scrolling shooter inspired by the arcades in
-the '80s.
+NGPC homebrew, qix it's the '80s.
 
 ## Controls (Mednafen)
 
@@ -27,19 +26,19 @@ the '80s.
 ```bash
 cd ~/projects/ngpc/devkit/
 # Copy framework from template or existing project:
-cp baseline/common/* sidewinder/common/
-cp baseline/lib/system.lib sidewinder/lib/
+cp baseline/common/* qix/common/
+cp baseline/lib/system.lib qix/lib/
 ```
 
 ### Build & Run
 ```bash
-cd sidewinder
+cd qix
 make clean && make && make run
 ```
 
 ## Project Structure
 ```
-sidewinder/
+qix/
 ├── Makefile
 ├── toolchain.mk        # Relative toolchain paths
 ├── src/
@@ -53,7 +52,7 @@ sidewinder/
 ├── lib/
 │   └── system.lib      # NGPC system library (copy in)
 ├── lcf/
-│   └── sidewinder.lcf       # Linker command file
+│   └── qix.lcf       # Linker command file
 ├── tools/
 │   └── build_assets.py  # Sprite/tile data generator
 ├── assets/             # Source artwork
