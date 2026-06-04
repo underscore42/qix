@@ -223,8 +223,6 @@ static u8 stix_tmap[FB_ROWS][FB_COLS]; /* stix in-progress */
 static u8 tmap_safe(s16 tx, s16 ty)
 {
     if(tx<0||tx>=(s16)FB_COLS||ty<0||ty>=(s16)FB_ROWS) return 0u;
-    /* Outermost tiles contain the border line - flood fill boundary */
-    if(tx==0||tx==(s16)(FB_COLS-1)||ty==0||ty==(s16)(FB_ROWS-1)) return 1u;
     return (tmap[ty][tx]!=0u)?1u:0u;
 }
 
@@ -250,13 +248,13 @@ static u8 px_walkable(s16 px, s16 py)
     tx=PX_TO_TX(px); ty=PX_TO_TY(py);
     /* Must be a filled tile */
     if(tmap[ty][tx]<2u) return 0u;
-    /* At least one neighbour must be truly open (tmap==0, not border tile) */
+    /* At least one neighbour must be open OR border (so player can reach border) */
     {
         s16 n;
-        n=tx+1; if(n<(s16)FB_COLS && tmap[ty][n]==0u) return 1u;
-        n=tx-1; if(n>=0          && tmap[ty][n]==0u) return 1u;
-        n=ty+1; if(n<(s16)FB_ROWS && tmap[n][tx]==0u) return 1u;
-        n=ty-1; if(n>=0          && tmap[n][tx]==0u) return 1u;
+        n=tx+1; if(n<(s16)FB_COLS && tmap[ty][n]<=1u) return 1u;
+        n=tx-1; if(n>=0          && tmap[ty][n]<=1u) return 1u;
+        n=ty+1; if(n<(s16)FB_ROWS && tmap[n][tx]<=1u) return 1u;
+        n=ty-1; if(n>=0          && tmap[n][tx]<=1u) return 1u;
     }
     return 0u;
 }
@@ -788,13 +786,14 @@ static void do_fill(u8 slow)
     u8  d,found=0u;
     static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
 
-    /* Mark stix path tiles as boundary in tmap only - don't paint solid.
-     * Stix pixels are already drawn bright white. Flood fill stops at
-     * them because tmap marks those tiles as safe (non-empty). */
+    /* Mark and paint stix path tiles with fill colour */
     for(i=0;i<stix_len;i++){
         s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
         if(!tmap_safe(tx,ty)){
+            u8 pal=(u8)(1u+(fill_color&7u));
             tmap[ty][tx]=(u8)(2u+fill_color);
+            fb_fill_tile((u8)tx,(u8)ty,2u);
+            fb_set_fill_pal((u8)tx,(u8)ty,pal);
             claimed_tiles++;
         }
     }
@@ -822,9 +821,24 @@ static void do_fill(u8 slow)
 
     stix_clear_tmap();
     stix_len=0u; pl_drawing=0u;
-    /* Redraw border - fill tiles may have overwritten border pixels */
+    /* Erase Qix trail before resetting to prevent debris */
+    qix_erase();
     draw_border();
-    /* Redraw fill edges as bright white traversable lines */
+    qix_npts=1u;
+    /* Snap player to walkable position after fill
+     * (player's tile may now be interior to filled region) */
+    if(!px_walkable(pl_px,pl_py)&&!px_on_border(pl_px,pl_py)){
+        /* Find nearest border pixel on same column then row */
+        s16 try_x, try_y;
+        for(try_x=(s16)BDR_L; try_x<=(s16)BDR_R; try_x++){
+            if(px_on_border(try_x,pl_py)){pl_px=try_x; break;}
+        }
+        if(!px_on_border(pl_px,pl_py)){
+            for(try_y=(s16)BDR_T; try_y<=(s16)BDR_B; try_y++){
+                if(px_on_border(pl_px,try_y)){pl_py=try_y; break;}
+            }
+        }
+    }
     draw_hud();
 }
 
@@ -909,10 +923,9 @@ static void init_level(void)
     /* Clear tile maps */
     for(ty=0;ty<FB_ROWS;ty++) for(tx=0;tx<FB_COLS;tx++){tmap[ty][tx]=0u;stix_tmap[ty][tx]=0u;}
 
-    /* Border tiles = safe */
-    /* Border is visual only - tmap tracks filled regions, not border */
-
-    total_tiles=(u16)((FB_ROWS-2u)*(FB_COLS-2u));
+    /* Mark border tile ring as tmap=1 so flood fill stops there */
+    for(tx=0;tx<FB_COLS;tx++){tmap[0][tx]=1u;tmap[FB_ROWS-1][tx]=1u;}
+    for(ty=0;ty<FB_ROWS;ty++){tmap[ty][0]=1u;tmap[ty][FB_COLS-1]=1u;}total_tiles=(u16)((FB_ROWS-2u)*(FB_COLS-2u));
     claimed_tiles=0u; stix_len=0u;
 
     /* Clear screen completely */
@@ -1068,7 +1081,7 @@ static void update_play(void)
         } else {
             pl_gate++;
             {
-                u8 rate = btn_b ? 4u : 8u; /* slow=8 frames, fast=4 frames per tile step */
+                u8 rate = btn_b ? 2u : 4u; /* slow=4 frames, fast=2 frames per 4px step */
                 can_move = (pl_gate >= rate) ? 1u : 0u;
                 if(can_move) pl_gate = 0u;
             }
@@ -1076,10 +1089,10 @@ static void update_play(void)
         if(can_move) {
             if(drawing) {
                 /* Move one full tile (8px) when drawing - aligns stix to tile grid */
-                if     (joy & J_UP)    { npy=(s16)(npy-8); moved=1u; }
-                else if(joy & J_DOWN)  { npy=(s16)(npy+8); moved=1u; }
-                else if(joy & J_LEFT)  { npx=(s16)(npx-8); moved=1u; }
-                else if(joy & J_RIGHT) { npx=(s16)(npx+8); moved=1u; }
+                if     (joy & J_UP)    { npy=(s16)(npy-4); moved=1u; }
+                else if(joy & J_DOWN)  { npy=(s16)(npy+4); moved=1u; }
+                else if(joy & J_LEFT)  { npx=(s16)(npx-4); moved=1u; }
+                else if(joy & J_RIGHT) { npx=(s16)(npx+4); moved=1u; }
             } else {
                 if     (joy & J_UP)    { npy--; moved=1u; }
                 else if(joy & J_DOWN)  { npy++; moved=1u; }
