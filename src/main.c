@@ -107,6 +107,12 @@ static void fb_putpx(s16 px, s16 py, u8 col)
     u16  tid, mask, bits;
     u16 *tr;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return;
+    /* Never erase border or fill-edge pixels */
+    if(col==COL_BLACK){
+        u8 on_bdr=(u8)((px==(s16)BDR_L||px==(s16)BDR_R)&&py>=(s16)BDR_T&&py<=(s16)BDR_B);
+        u8 on_tb =(u8)((py==(s16)BDR_T||py==(s16)BDR_B)&&px>=(s16)BDR_L&&px<=(s16)BDR_R);
+        if(on_bdr||on_tb) return;
+    }
     tx=(u8)(px>>3); ty=(u8)(py>>3);
     lx=(u8)(7u-(px&7u));  /* NGPC tiles: pixel 0=leftmost is MSB end */
     ly=(u8)(py&7u);
@@ -116,6 +122,18 @@ static void fb_putpx(s16 px, s16 py, u8 col)
     fb[ty][tx][ly]=(u16)((fb[ty][tx][ly]&mask)|bits);
     tr=TILE_RAM_BASE+tid*8u;
     tr[ly]=fb[ty][tx][ly];
+}
+
+static u8 fb_getpx(s16 px, s16 py)
+{
+    u8  tx, ty, lx, ly;
+    u16 word;
+    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
+    tx=(u8)(px>>3); ty=(u8)(py>>3);
+    lx=(u8)(7u-(px&7u));
+    ly=(u8)(py&7u);
+    word=fb[ty][tx][ly];
+    return (u8)((word>>(lx*2u))&3u);
 }
 
 static void fb_fill_tile(u8 tx, u8 ty, u8 col)
@@ -223,32 +241,15 @@ static u8 px_on_border(s16 px, s16 py)
 
 /* Is fb-pixel on any safe line the player can walk?
  * = border OR edge of filled region */
-/* Read pixel colour from fb shadow */
-static u8 fb_getpx(s16 px, s16 py)
-{
-    u8  tx, ty, lx, ly;
-    u16 word;
-    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
-    tx=(u8)(px>>3); ty=(u8)(py>>3);
-    lx=(u8)(7u-(px&7u));
-    ly=(u8)(py&7u);
-    word=fb[ty][tx][ly];
-    return (u8)((word>>(lx*2u))&3u);
-}
-
 static u8 px_walkable(s16 px, s16 py)
 {
-    s16 tx, ty;
+    u8 col;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
+    /* On border line */
     if(px_on_border(px,py)) return 1u;
-    /* Walkable if on edge of filled region */
-    tx=PX_TO_TX(px); ty=PX_TO_TY(py);
-    if(!tmap_safe(tx,ty)) return 0u;
-    if(tmap[ty][tx]<=1u) return 0u; /* border tile not walkable here */
-    /* At least one neighbour must be open */
-    if(!tmap_safe((s16)(tx+1),ty)||!tmap_safe((s16)(tx-1),ty)||
-       !tmap_safe(tx,(s16)(ty+1))||!tmap_safe(tx,(s16)(ty-1))) return 1u;
-    return 0u;
+    /* On a bright pixel (fill edge or set stix line) */
+    col=fb_getpx(px,py);
+    return (col==COL_BRIGHT) ? 1u : 0u;
 }
 
 /* ============================================================
@@ -675,8 +676,9 @@ static u8 stix_closed(void)
     s16 hx,hy;
     if(stix_len<4u) return 0u;
     hx=stix_x[stix_len-1]; hy=stix_y[stix_len-1];
-    /* Closed if head landed on border or a different walkable pixel from start */
-    if(px_on_border(hx,hy)&&!(hx==stix_x[0]&&hy==stix_y[0])) return 1u;
+    /* Closed if head landed on any walkable pixel (border OR fill edge),
+     * at a different point from the start */
+    if(px_walkable(hx,hy)&&!(hx==stix_x[0]&&hy==stix_y[0])) return 1u;
     return 0u;
 }
 
@@ -736,13 +738,13 @@ static void do_fill(u8 slow)
     u8  d,found=0u;
     static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
 
-    /* Mark and paint stix path tiles as part of the fill */
+    /* Mark stix path tiles as boundary in tmap only - don't paint solid.
+     * Stix pixels are already drawn bright white. Flood fill stops at
+     * them because tmap marks those tiles as safe (non-empty). */
     for(i=0;i<stix_len;i++){
         s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
         if(!tmap_safe(tx,ty)){
             tmap[ty][tx]=(u8)(2u+fill_color);
-            fb_fill_tile((u8)tx,(u8)ty,2u);
-            fb_set_fill_pal((u8)tx,(u8)ty,(u8)(1u+(fill_color&3u)));
             claimed_tiles++;
         }
     }
@@ -1066,7 +1068,8 @@ static void update_play(void)
                 if(ex>(s16)BDR_R) ex=(s16)BDR_R;
                 if(ey<(s16)BDR_T) ey=(s16)BDR_T;
                 if(ey>(s16)BDR_B) ey=(s16)BDR_B;
-                if(px_on_border(ex,ey)){ pl_px=ex; pl_py=ey; }
+                /* Allow stepping onto fill edge even from border */
+                if(px_on_border(ex,ey)||px_walkable(ex,ey)){ pl_px=ex; pl_py=ey; }
             } else if(px_walkable(pl_px,pl_py)){
                 /* On set line: free movement along walkable pixels */
                 if(px_walkable(npx,npy)){ pl_px=npx; pl_py=npy; }
@@ -1074,8 +1077,8 @@ static void update_play(void)
 
         } else {
             if(pl_drawing == 0u) {
-                /* Start drawing only from border pixel */
-                if(px_on_border(pl_px, pl_py)) {
+                /* Start drawing from border or fill edge */
+                if(px_walkable(pl_px, pl_py)) {
                     pl_drawing = slow ? 1u : 2u;
                     start_stix();
                     play_sound(2);
@@ -1093,8 +1096,8 @@ static void update_play(void)
                         pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
                         pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
                     }
-                } else if(on_bdr && !(npx==stix_x[0] && npy==stix_y[0]) && stix_len>=3u) {
-                    /* Hit border at a different point = close and fill */
+                } else if(px_walkable(npx,npy) && !(npx==stix_x[0] && npy==stix_y[0]) && stix_len>=3u) {
+                    /* Hit border or fill edge at different point = close and fill */
                     pl_px=npx; pl_py=npy;
                     do_fill(slow);
                     pct=(total_tiles>0u)?(u16)(((u32)claimed_tiles*100u)/(u32)total_tiles):0u;
