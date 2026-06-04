@@ -107,11 +107,12 @@ static void fb_putpx(s16 px, s16 py, u8 col)
     u16  tid, mask, bits;
     u16 *tr;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return;
-    /* Never erase border or fill-edge pixels */
-    if(col==COL_BLACK){
-        u8 on_bdr=(u8)((px==(s16)BDR_L||px==(s16)BDR_R)&&py>=(s16)BDR_T&&py<=(s16)BDR_B);
-        u8 on_tb =(u8)((py==(s16)BDR_T||py==(s16)BDR_B)&&px>=(s16)BDR_L&&px<=(s16)BDR_R);
-        if(on_bdr||on_tb) return;
+    /* Never overwrite permanent bright pixels (border, fill edges, set lines).
+     * Qix uses COL_DIM/COL_MID only so its erase won't trigger this. */
+    if(col!=COL_BRIGHT){
+        u8 curtx=(u8)(px>>3), curtl=(u8)(7u-(px&7u)), curty=(u8)(py>>3), curly=(u8)(py&7u);
+        u16 cur=(u16)((fb[curty][curtx][curly]>>(curtl*2u))&3u);
+        if(cur==COL_BRIGHT) return;
     }
     tx=(u8)(px>>3); ty=(u8)(py>>3);
     lx=(u8)(7u-(px&7u));  /* NGPC tiles: pixel 0=leftmost is MSB end */
@@ -243,13 +244,21 @@ static u8 px_on_border(s16 px, s16 py)
  * = border OR edge of filled region */
 static u8 px_walkable(s16 px, s16 py)
 {
-    u8 col;
+    s16 tx, ty;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
-    /* On border line */
     if(px_on_border(px,py)) return 1u;
-    /* On a bright pixel (fill edge or set stix line) */
-    col=fb_getpx(px,py);
-    return (col==COL_BRIGHT) ? 1u : 0u;
+    tx=PX_TO_TX(px); ty=PX_TO_TY(py);
+    /* Must be a filled tile */
+    if(tmap[ty][tx]<2u) return 0u;
+    /* At least one neighbour must be truly open (tmap==0, not border tile) */
+    {
+        s16 n;
+        n=tx+1; if(n<(s16)FB_COLS && tmap[ty][n]==0u) return 1u;
+        n=tx-1; if(n>=0          && tmap[ty][n]==0u) return 1u;
+        n=ty+1; if(n<(s16)FB_ROWS && tmap[n][tx]==0u) return 1u;
+        n=ty-1; if(n>=0          && tmap[n][tx]==0u) return 1u;
+    }
+    return 0u;
 }
 
 /* ============================================================
@@ -415,7 +424,7 @@ static void qix_draw(void)
 
         /* Draw 3 lines: dim oldest, dim middle, bright head */
         for(i=0; i<npts && i<3u; i++){
-            u8  col = (i==(u8)(npts-1u)) ? (u8)COL_BRIGHT : (u8)COL_DIM;
+            u8  col = (i==(u8)(npts-1u)) ? (u8)COL_MID : (u8)COL_DIM;
             s16 scale = (i==(u8)(npts-1u)) ? 100 : (s16)(60+(i*20));
             hx = qix_x[npts-1u-i]; hy = qix_y[npts-1u-i];
             px2 = (s16)(px*scale/100);
@@ -650,8 +659,10 @@ static void start_stix(void)
 static void cancel_stix(void)
 {
     u16 i;
-    for(i=0;i<stix_len;i++)
-        fb_putpx(stix_x[i],stix_y[i],COL_BLACK);
+    /* Erase lines between stix points */
+    for(i=1u;i<stix_len;i++)
+        cancel_stix_erase_line(stix_x[i-1],stix_y[i-1],stix_x[i],stix_y[i]);
+    if(stix_len>0u) fb_putpx(stix_x[0],stix_y[0],COL_BLACK);
     stix_clear_tmap();
     stix_len=0u; pl_drawing=0u; play_sound(0);
 }
@@ -659,16 +670,55 @@ static void cancel_stix(void)
 static void extend_stix(s16 px, s16 py)
 {
     u16 i, check;
+    s16 prev_x, prev_y;
+    u8  stix_col;
     if(stix_len>0u&&stix_x[stix_len-1]==px&&stix_y[stix_len-1]==py) return;
-    /* No backtracking: reject if pixel matches any recent stix point */
+    /* No backtracking */
     check = (stix_len > 8u) ? stix_len - 8u : 0u;
     for(i=check; i<stix_len; i++){
-        if(stix_x[i]==px && stix_y[i]==py) return; /* blocked */
+        if(stix_x[i]==px && stix_y[i]==py) return;
     }
-    if(stix_len>=MAX_STIX){cancel_stix();return;}
+    if(stix_len>=(u16)MAX_STIX){cancel_stix();return;}
+    stix_col=(pl_drawing==1u)?(u8)COL_BRIGHT:(u8)COL_MID;
+    /* Draw line from previous point to this point */
+    if(stix_len>0u){
+        prev_x=stix_x[stix_len-1]; prev_y=stix_y[stix_len-1];
+        /* Use fb_line equivalent with stix colour */
+        {
+            s16 dx,dy,sx,sy,err,e2,x0=prev_x,y0=prev_y;
+            dx=(px>x0)?(s16)(px-x0):(s16)(x0-px);
+            dy=(py>y0)?(s16)(py-y0):(s16)(y0-py);
+            sx=(x0<px)?1:-1; sy=(y0<py)?1:-1;
+            err=dx-dy;
+            for(;;){
+                fb_putpx(x0,y0,stix_col);
+                if(x0==px&&y0==py) break;
+                e2=(s16)(2*err);
+                if(e2>-dy){err=(s16)(err-dy);x0=(s16)(x0+sx);}
+                if(e2< dx){err=(s16)(err+dx);y0=(s16)(y0+sy);}
+            }
+        }
+    } else {
+        fb_putpx(px,py,stix_col);
+    }
     stix_x[stix_len]=px; stix_y[stix_len]=py;
-    fb_putpx(px,py,(pl_drawing==1u)?(u8)COL_BRIGHT:(u8)COL_MID);
     stix_len++;
+}
+
+static void cancel_stix_erase_line(s16 x0, s16 y0, s16 x1, s16 y1)
+{
+    s16 dx,dy,sx,sy,err,e2;
+    dx=(x1>x0)?(s16)(x1-x0):(s16)(x0-x1);
+    dy=(y1>y0)?(s16)(y1-y0):(s16)(y0-y1);
+    sx=(x0<x1)?1:-1; sy=(y0<y1)?1:-1;
+    err=dx-dy;
+    for(;;){
+        fb_putpx(x0,y0,COL_BLACK);
+        if(x0==x1&&y0==y1) break;
+        e2=(s16)(2*err);
+        if(e2>-dy){err=(s16)(err-dy);x0=(s16)(x0+sx);}
+        if(e2< dx){err=(s16)(err+dx);y0=(s16)(y0+sy);}
+    }
 }
 
 static u8 stix_closed(void)
@@ -775,7 +825,6 @@ static void do_fill(u8 slow)
     /* Redraw border - fill tiles may have overwritten border pixels */
     draw_border();
     /* Redraw fill edges as bright white traversable lines */
-    redraw_fill_edges();
     draw_hud();
 }
 
@@ -959,7 +1008,7 @@ static void update_dead(void)
             cancel_stix();
             /* Redraw open tiles black, keep fills */
             {u8 tx2,ty2; for(ty2=0;ty2<FB_ROWS;ty2++) for(tx2=0;tx2<FB_COLS;tx2++) if(!tmap[ty2][tx2]) fb_clear_tile(tx2,ty2);}
-            draw_border(); redraw_fill_edges(); qix_draw();
+            draw_border(); qix_draw();
             pl_px=(s16)BDR_L; pl_py=(s16)(FB_H/2);
             pl_drawing=0u; stix_len=0u;
             game_state=STATE_LEVEL_IN; state_timer=50u; play_sound(1);
@@ -1015,20 +1064,28 @@ static void update_play(void)
     {
         u8 can_move;
         if(!drawing) {
-            can_move = 1u; /* always responsive on border */
+            can_move = 1u;
         } else {
             pl_gate++;
             {
-                u8 rate = btn_b ? 1u : 3u;
+                u8 rate = btn_b ? 4u : 8u; /* slow=8 frames, fast=4 frames per tile step */
                 can_move = (pl_gate >= rate) ? 1u : 0u;
                 if(can_move) pl_gate = 0u;
             }
         }
         if(can_move) {
-            if     (joy & J_UP)    { npy--; moved=1u; }
-            else if(joy & J_DOWN)  { npy++; moved=1u; }
-            else if(joy & J_LEFT)  { npx--; moved=1u; }
-            else if(joy & J_RIGHT) { npx++; moved=1u; }
+            if(drawing) {
+                /* Move one full tile (8px) when drawing - aligns stix to tile grid */
+                if     (joy & J_UP)    { npy=(s16)(npy-8); moved=1u; }
+                else if(joy & J_DOWN)  { npy=(s16)(npy+8); moved=1u; }
+                else if(joy & J_LEFT)  { npx=(s16)(npx-8); moved=1u; }
+                else if(joy & J_RIGHT) { npx=(s16)(npx+8); moved=1u; }
+            } else {
+                if     (joy & J_UP)    { npy--; moved=1u; }
+                else if(joy & J_DOWN)  { npy++; moved=1u; }
+                else if(joy & J_LEFT)  { npx--; moved=1u; }
+                else if(joy & J_RIGHT) { npx++; moved=1u; }
+            }
         }
     }
 
@@ -1054,22 +1111,25 @@ static void update_play(void)
             /* On outer border: constrain to border path */
             /* On set lines (fill edges): free movement */
             if(px_on_border(pl_px,pl_py)){
-                /* Border traversal: lock perpendicular axis */
                 s16 ex=npx, ey=npy;
                 u8  on_left  =(u8)(pl_px==(s16)BDR_L);
                 u8  on_right =(u8)(pl_px==(s16)BDR_R);
                 u8  on_top   =(u8)(pl_py==(s16)BDR_T);
                 u8  on_bottom=(u8)(pl_py==(s16)BDR_B);
-                /* On vertical edges: only move vertically UNLESS at corner */
-                if((on_left||on_right) && !on_top && !on_bottom) ex=pl_px;
-                /* On horizontal edges: only move horizontally UNLESS at corner */
-                if((on_top||on_bottom) && !on_left && !on_right) ey=pl_py;
+                /* Clamp to field */
                 if(ex<(s16)BDR_L) ex=(s16)BDR_L;
                 if(ex>(s16)BDR_R) ex=(s16)BDR_R;
                 if(ey<(s16)BDR_T) ey=(s16)BDR_T;
                 if(ey>(s16)BDR_B) ey=(s16)BDR_B;
-                /* Allow stepping onto fill edge even from border */
-                if(px_on_border(ex,ey)||px_walkable(ex,ey)){ pl_px=ex; pl_py=ey; }
+                /* If destination is walkable (border or set line), move freely */
+                if(px_on_border(ex,ey)||px_walkable(ex,ey)){
+                    pl_px=ex; pl_py=ey;
+                } else {
+                    /* Not walkable - constrain to border path */
+                    if((on_left||on_right) && !on_top && !on_bottom) ex=pl_px;
+                    if((on_top||on_bottom) && !on_left && !on_right) ey=pl_py;
+                    if(px_on_border(ex,ey)){ pl_px=ex; pl_py=ey; }
+                }
             } else if(px_walkable(pl_px,pl_py)){
                 /* On set line: free movement along walkable pixels */
                 if(px_walkable(npx,npy)){ pl_px=npx; pl_py=npy; }
