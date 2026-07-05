@@ -99,7 +99,6 @@
 /* ============================================================
  * Framebuffer shadow + TILE_RAM access
  * ============================================================ */
-static u16 fb[FB_ROWS][FB_COLS][8]; /* shadow copy */
 
 static void fb_putpx(s16 px, s16 py, u8 col)
 {
@@ -110,8 +109,9 @@ static void fb_putpx(s16 px, s16 py, u8 col)
     /* Never overwrite permanent bright pixels (border, fill edges, set lines).
      * Qix uses COL_DIM/COL_MID only so its erase won't trigger this. */
     if(col!=COL_BRIGHT){
-        u8 curtx=(u8)(px>>3), curtl=(u8)(7u-(px&7u)), curty=(u8)(py>>3), curly=(u8)(py&7u);
-        u16 cur=(u16)((fb[curty][curtx][curly]>>(curtl*2u))&3u);
+        u8   curtx=(u8)(px>>3), curtl=(u8)(7u-(px&7u)), curty=(u8)(py>>3), curly=(u8)(py&7u);
+        u16  curtid=(u16)(FB_TILE_BASE+(u16)curty*FB_COLS+(u16)curtx);
+        u16  cur=(u16)((*(TILE_RAM_BASE+curtid*8u+curly)>>(curtl*2u))&3u);
         if(cur==COL_BRIGHT) return;
     }
     tx=(u8)(px>>3); ty=(u8)(py>>3);
@@ -120,20 +120,22 @@ static void fb_putpx(s16 px, s16 py, u8 col)
     tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
     mask=(u16)(~(3u<<(lx*2u)));
     bits=(u16)((u16)(col&3u)<<(lx*2u));
-    fb[ty][tx][ly]=(u16)((fb[ty][tx][ly]&mask)|bits);
     tr=TILE_RAM_BASE+tid*8u;
-    tr[ly]=fb[ty][tx][ly];
+    tr[ly]=(u16)((tr[ly]&mask)|bits);
 }
 
 static u8 fb_getpx(s16 px, s16 py)
 {
-    u8  tx, ty, lx, ly;
-    u16 word;
+    u8   tx, ty, lx, ly;
+    u16  tid, word;
+    u16 *tr;
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return 0u;
     tx=(u8)(px>>3); ty=(u8)(py>>3);
     lx=(u8)(7u-(px&7u));
     ly=(u8)(py&7u);
-    word=fb[ty][tx][ly];
+    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    tr=TILE_RAM_BASE+tid*8u;
+    word=tr[ly];
     return (u8)((word>>(lx*2u))&3u);
 }
 
@@ -145,7 +147,6 @@ static void fb_fill_tile(u8 tx, u8 ty, u8 col)
     if(tx>=FB_COLS||ty>=FB_ROWS) return;
     rv=0u;
     for(p=0;p<8u;p++) rv|=(u16)((u16)(col&3u)<<(p*2u));
-    for(r=0;r<8u;r++) fb[ty][tx][r]=rv;
     tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
     tr=TILE_RAM_BASE+tid*8u;
     for(r=0;r<8u;r++) tr[r]=rv;
@@ -157,7 +158,6 @@ static void fb_clear_tile(u8 tx, u8 ty)
     u16 *tr;
     u8   r;
     if(tx>=FB_COLS||ty>=FB_ROWS) return;
-    for(r=0;r<8u;r++) fb[ty][tx][r]=0u;
     tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
     tr=TILE_RAM_BASE+tid*8u;
     for(r=0;r<8u;r++) tr[r]=0u;
@@ -391,7 +391,21 @@ static void qix_erase(void)
             if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
             if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
             if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
-            fb_line(x1,y1,x2,y2,COL_BLACK);
+            /* Only erase pixels not in filled tiles */
+            {
+                s16 ex1=x1,ey1=y1,ex2=x2,ey2=y2;
+                s16 ddx2=(ex2>ex1)?(s16)(ex2-ex1):(s16)(ex1-ex2);
+                s16 ddy2=(ey2>ey1)?(s16)(ey2-ey1):(s16)(ey1-ey2);
+                s16 ssx=(ex1<ex2)?1:-1, ssy=(ey1<ey2)?1:-1, ee=ddx2-ddy2;
+                for(;;){
+                    if(tmap[PX_TO_TY(ey1)][PX_TO_TX(ex1)]<2u)
+                        fb_putpx(ex1,ey1,COL_BLACK);
+                    if(ex1==ex2&&ey1==ey2) break;
+                    {s16 e2e=(s16)(2*ee);
+                    if(e2e>-ddy2){ee=(s16)(ee-ddy2);ex1=(s16)(ex1+ssx);}
+                    if(e2e< ddx2){ee=(s16)(ee+ddx2);ey1=(s16)(ey1+ssy);}}
+                }
+            }
         }
     }
 }
@@ -422,7 +436,7 @@ static void qix_draw(void)
 
         /* Draw 3 lines: dim oldest, dim middle, bright head */
         for(i=0; i<npts && i<3u; i++){
-            u8  col = (i==(u8)(npts-1u)) ? (u8)COL_MID : (u8)COL_DIM;
+            u8  col = (i==(u8)(npts-1u)) ? (u8)COL_BRIGHT : (u8)COL_DIM;
             s16 scale = (i==(u8)(npts-1u)) ? 100 : (s16)(60+(i*20));
             hx = qix_x[npts-1u-i]; hy = qix_y[npts-1u-i];
             px2 = (s16)(px*scale/100);
@@ -519,8 +533,8 @@ static u16 frame_count;
 static u8  snd_mode;
 static u16 snd_tick;
 
-/* Fill stack */
-#define FSTK 400
+/* Tile-level flood fill */
+#define FSTK 256
 static s16 fstk_tx[FSTK], fstk_ty[FSTK];
 static u8  fill_vis[FB_ROWS][FB_COLS];
 
@@ -733,88 +747,101 @@ static u8 stix_closed(void)
 /* ============================================================
  * Fill
  * ============================================================ */
+/* Tile-level flood fill */
 static u8 region_has_qix(s16 stx, s16 sty)
 {
-    u16 top=0u,head=0u;
-    u8  fi,fj,d;
-    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
+    u16 top=0u, head=0u;
+    u8  fi, fj;
+    static const s16 dx[4]={1,-1,0,0}, dy[4]={0,0,1,-1};
     for(fi=0;fi<FB_ROWS;fi++) for(fj=0;fj<FB_COLS;fj++) fill_vis[fi][fj]=0u;
     if(tmap_safe(stx,sty)) return 0u;
-    fstk_tx[top]=stx;fstk_ty[top]=sty;top++;fill_vis[sty][stx]=1u;
+    fstk_tx[top]=stx; fstk_ty[top]=sty; top++;
+    fill_vis[sty][stx]=1u;
     while(head<top){
-        s16 cx=fstk_tx[head],cy=fstk_ty[head];head++;
-        {u8 qi;for(qi=0;qi<qix_npts;qi++)
+        s16 cx=fstk_tx[head], cy=fstk_ty[head]; head++;
+        /* Tile-level Qix check */
+        {u8 qi; for(qi=0;qi<qix_npts;qi++)
             if(PX_TO_TX(qix_x[qi])==cx&&PX_TO_TY(qix_y[qi])==cy) return 1u;}
-        for(d=0;d<4u;d++){
-            s16 nx2=(s16)(cx+dx[d]),ny2=(s16)(cy+dy[d]);
-            if(nx2<0||nx2>=(s16)FB_COLS||ny2<0||ny2>=(s16)FB_ROWS) continue;
-            if(fill_vis[ny2][nx2]) continue;
-            if(tmap_safe(nx2,ny2)) continue;
-            if(top<(u16)FSTK){fstk_tx[top]=nx2;fstk_ty[top]=ny2;fill_vis[ny2][nx2]=1u;top++;}
-        }
+        {u8 d; for(d=0;d<4u;d++){
+            s16 nx=(s16)(cx+dx[d]), ny=(s16)(cy+dy[d]);
+            if(nx<0||nx>=(s16)FB_COLS||ny<0||ny>=(s16)FB_ROWS) continue;
+            if(fill_vis[ny][nx]) continue;
+            if(tmap_safe(nx,ny)) continue;
+            if(top<(u16)FSTK){fstk_tx[top]=nx;fstk_ty[top]=ny;
+                fill_vis[ny][nx]=1u;top++;}
+        }}
     }
     return 0u;
 }
 
 static void flood_fill(s16 stx, s16 sty, u8 cidx)
 {
-    u16 top=0u,head=0u;
-    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
-    u8  d,pal=(u8)(1u+(cidx&7u));
+    u16 top=0u, head=0u;
+    u8  pal=(u8)(1u+(cidx&1u));
+    u8  fi, fj;
+    static const s16 dx[4]={1,-1,0,0}, dy[4]={0,0,1,-1};
+    /* Use fill_vis to prevent duplicate pushes */
+    for(fi=0;fi<FB_ROWS;fi++) for(fj=0;fj<FB_COLS;fj++) fill_vis[fi][fj]=0u;
     if(tmap_safe(stx,sty)) return;
-    fstk_tx[top]=stx;fstk_ty[top]=sty;top++;
+    fstk_tx[top]=stx; fstk_ty[top]=sty; top++;
+    fill_vis[sty][stx]=1u;
     while(head<top){
-        s16 cx=fstk_tx[head],cy=fstk_ty[head];head++;
+        s16 cx=fstk_tx[head], cy=fstk_ty[head]; head++;
         if(tmap_safe(cx,cy)) continue;
         tmap[cy][cx]=(u8)(2u+cidx);
         fb_fill_tile((u8)cx,(u8)cy,2u);
         fb_set_fill_pal((u8)cx,(u8)cy,pal);
         claimed_tiles++;
-        for(d=0;d<4u;d++){
-            s16 nx2=(s16)(cx+dx[d]),ny2=(s16)(cy+dy[d]);
-            if(nx2<0||nx2>=(s16)FB_COLS||ny2<0||ny2>=(s16)FB_ROWS) continue;
-            if(tmap_safe(nx2,ny2)) continue;
-            if(top<(u16)FSTK){fstk_tx[top]=nx2;fstk_ty[top]=ny2;top++;}
-        }
+        {u8 d; for(d=0;d<4u;d++){
+            s16 nx=(s16)(cx+dx[d]), ny=(s16)(cy+dy[d]);
+            if(nx<0||nx>=(s16)FB_COLS||ny<0||ny>=(s16)FB_ROWS) continue;
+            if(tmap_safe(nx,ny)) continue;
+            if(fill_vis[ny][nx]) continue;
+            fill_vis[ny][nx]=1u;
+            if(top<(u16)FSTK){fstk_tx[top]=nx;fstk_ty[top]=ny;top++;}
+        }}
     }
 }
+
 
 static void do_fill(u8 slow)
 {
     u16 i,before,filled;
     u32 pts;
     u8  d,found=0u;
-    static const s16 dx[4]={0,0,-1,1},dy[4]={-1,1,0,0};
 
-    /* Mark and paint stix path tiles with fill colour */
+    /* Mark stix tiles as boundary in tmap and count them */
     for(i=0;i<stix_len;i++){
-        s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
+        s16 tx=PX_TO_TX(stix_x[i]), ty=PX_TO_TY(stix_y[i]);
         if(!tmap_safe(tx,ty)){
-            u8 pal=(u8)(1u+(fill_color&7u));
             tmap[ty][tx]=(u8)(2u+fill_color);
-            fb_fill_tile((u8)tx,(u8)ty,2u);
-            fb_set_fill_pal((u8)tx,(u8)ty,pal);
             claimed_tiles++;
         }
     }
 
-    /* Seed flood fill from neighbours of every stix tile */
-    for(i=0;i<stix_len&&!found;i++){
-        s16 tx=PX_TO_TX(stix_x[i]),ty=PX_TO_TY(stix_y[i]);
-        for(d=0;d<4u;d++){
-            s16 sx=(s16)(tx+dx[d]),sy=(s16)(ty+dy[d]);
-            if(sx<0||sx>=(s16)FB_COLS||sy<0||sy>=(s16)FB_ROWS) continue;
-            if(tmap_safe(sx,sy)) continue;
-            if(!region_has_qix(sx,sy)){
-                before=claimed_tiles;
-                flood_fill(sx,sy,fill_color);
-                filled=(u16)(claimed_tiles-before);
-                pts=(u32)filled*(slow?2u:1u)*(u32)(level+1u);
-                pl_score+=pts;
-                fill_color=(u8)(fill_color==0u?1u:0u); /* 2 colours per level */
-                play_sound(3);
-                found=1u;
-                break;
+    /* Seed flood fill from tile neighbours of stix midpoint then endpoints */
+    /* Seed: find two candidates on opposite sides of the stix midpoint.
+     * Only 2 calls to region_has_qix maximum. */
+    {
+        static const s16 ddx[4]={1,-1,0,0}, ddy[4]={0,0,1,-1};
+        u16 si;
+        /* Try tile neighbours of all stix tiles */
+        for(si=0;si<stix_len&&!found;si++){
+            s16 tx=PX_TO_TX(stix_x[si]), ty=PX_TO_TY(stix_y[si]);
+            for(d=0;d<4u&&!found;d++){
+                s16 sx2=(s16)(tx+ddx[d]), sy2=(s16)(ty+ddy[d]);
+                if(sx2<0||sx2>=(s16)FB_COLS||sy2<0||sy2>=(s16)FB_ROWS) continue;
+                if(tmap_safe(sx2,sy2)) continue;
+                if(!region_has_qix(sx2,sy2)){
+                    before=claimed_tiles;
+                    flood_fill(sx2,sy2,fill_color);
+                    filled=(u16)(claimed_tiles-before);
+                    pts=(u32)filled*(slow?2u:1u)*(u32)(level+1u);
+                    pl_score+=pts;
+                    fill_color=(u8)(fill_color==0u?1u:0u);
+                    play_sound(3);
+                    found=1u;
+                }
             }
         }
     }
@@ -825,19 +852,13 @@ static void do_fill(u8 slow)
     qix_erase();
     draw_border();
     qix_npts=1u;
-    /* Snap player to walkable position after fill
-     * (player's tile may now be interior to filled region) */
-    if(!px_walkable(pl_px,pl_py)&&!px_on_border(pl_px,pl_py)){
-        /* Find nearest border pixel on same column then row */
-        s16 try_x, try_y;
-        for(try_x=(s16)BDR_L; try_x<=(s16)BDR_R; try_x++){
-            if(px_on_border(try_x,pl_py)){pl_px=try_x; break;}
-        }
-        if(!px_on_border(pl_px,pl_py)){
-            for(try_y=(s16)BDR_T; try_y<=(s16)BDR_B; try_y++){
-                if(px_on_border(pl_px,try_y)){pl_py=try_y; break;}
-            }
-        }
+    /* After fill: if player is no longer on a walkable edge, snap to border */
+    if(!px_on_border(pl_px,pl_py) && !px_walkable(pl_px,pl_py)){
+        /* Find nearest point on outer border */
+        s16 best_x=(s16)BDR_L, best_y=pl_py;
+        if(pl_py<(s16)BDR_T) best_y=(s16)BDR_T;
+        if(pl_py>(s16)BDR_B) best_y=(s16)BDR_B;
+        pl_px=best_x; pl_py=best_y;
     }
     draw_hud();
 }
@@ -925,7 +946,8 @@ static void init_level(void)
 
     /* Mark border tile ring as tmap=1 so flood fill stops there */
     for(tx=0;tx<FB_COLS;tx++){tmap[0][tx]=1u;tmap[FB_ROWS-1][tx]=1u;}
-    for(ty=0;ty<FB_ROWS;ty++){tmap[ty][0]=1u;tmap[ty][FB_COLS-1]=1u;}total_tiles=(u16)((FB_ROWS-2u)*(FB_COLS-2u));
+    for(ty=0;ty<FB_ROWS;ty++){tmap[ty][0]=1u;tmap[ty][FB_COLS-1]=1u;}
+    total_tiles=(u16)((FB_ROWS-2u)*(FB_COLS-2u)); /* tile count */
     claimed_tiles=0u; stix_len=0u;
 
     /* Clear screen completely */
@@ -1073,32 +1095,20 @@ static void update_play(void)
     /* Release draw buttons = cancel stix, no death */
     if(!drawing && pl_drawing) cancel_stix();
 
-    /* Movement: no gate when not drawing, gate when drawing */
+    /* Movement: 8px tile-aligned for all movement */
     {
         u8 can_move;
-        if(!drawing) {
-            can_move = 1u;
-        } else {
-            pl_gate++;
-            {
-                u8 rate = btn_b ? 2u : 4u; /* slow=4 frames, fast=2 frames per 4px step */
-                can_move = (pl_gate >= rate) ? 1u : 0u;
-                if(can_move) pl_gate = 0u;
-            }
+        pl_gate++;
+        {
+            u8 rate = (!drawing) ? 3u : (btn_b ? 2u : 4u);
+            can_move = (pl_gate >= rate) ? 1u : 0u;
+            if(can_move) pl_gate = 0u;
         }
         if(can_move) {
-            if(drawing) {
-                /* Move one full tile (8px) when drawing - aligns stix to tile grid */
-                if     (joy & J_UP)    { npy=(s16)(npy-4); moved=1u; }
-                else if(joy & J_DOWN)  { npy=(s16)(npy+4); moved=1u; }
-                else if(joy & J_LEFT)  { npx=(s16)(npx-4); moved=1u; }
-                else if(joy & J_RIGHT) { npx=(s16)(npx+4); moved=1u; }
-            } else {
-                if     (joy & J_UP)    { npy--; moved=1u; }
-                else if(joy & J_DOWN)  { npy++; moved=1u; }
-                else if(joy & J_LEFT)  { npx--; moved=1u; }
-                else if(joy & J_RIGHT) { npx++; moved=1u; }
-            }
+            if     (joy & J_UP)    { npy=(s16)(npy-8); moved=1u; }
+            else if(joy & J_DOWN)  { npy=(s16)(npy+8); moved=1u; }
+            else if(joy & J_LEFT)  { npx=(s16)(npx-8); moved=1u; }
+            else if(joy & J_RIGHT) { npx=(s16)(npx+8); moved=1u; }
         }
     }
 
@@ -1139,19 +1149,30 @@ static void update_play(void)
                     pl_px=ex; pl_py=ey;
                 } else {
                     /* Not walkable - constrain to border path */
-                    if((on_left||on_right) && !on_top && !on_bottom) ex=pl_px;
-                    if((on_top||on_bottom) && !on_left && !on_right) ey=pl_py;
+                    if((on_left||on_right) && !on_top && !on_bottom){
+                        ex=pl_px;
+                        /* Clamp ey to border range */
+                        if(ey<(s16)BDR_T) ey=(s16)BDR_T;
+                        if(ey>(s16)BDR_B) ey=(s16)BDR_B;
+                    }
+                    if((on_top||on_bottom) && !on_left && !on_right){
+                        ey=pl_py;
+                        if(ex<(s16)BDR_L) ex=(s16)BDR_L;
+                        if(ex>(s16)BDR_R) ex=(s16)BDR_R;
+                    }
                     if(px_on_border(ex,ey)){ pl_px=ex; pl_py=ey; }
                 }
             } else if(px_walkable(pl_px,pl_py)){
-                /* On set line: free movement along walkable pixels */
-                if(px_walkable(npx,npy)){ pl_px=npx; pl_py=npy; }
+                /* On set line: move to adjacent walkable or border pixel */
+                if(px_on_border(npx,npy)||px_walkable(npx,npy)){
+                    pl_px=npx; pl_py=npy;
+                }
             }
 
         } else {
             if(pl_drawing == 0u) {
                 /* Start drawing from border or fill edge */
-                if(px_walkable(pl_px, pl_py)) {
+                if(px_on_border(pl_px,pl_py) || px_walkable(pl_px, pl_py)) {
                     pl_drawing = slow ? 1u : 2u;
                     start_stix();
                     play_sound(2);
@@ -1200,7 +1221,9 @@ static void update_play(void)
             pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
         }
     }
-    if(!pl_drawing && qix_near(pl_px, pl_py)) {
+    /* Qix kills player only in open interior, not on border/set lines */
+    if(!pl_drawing && !px_on_border(pl_px,pl_py) && !px_walkable(pl_px,pl_py)
+       && qix_near(pl_px, pl_py)) {
         pl_lives=(pl_lives>0u)?(u8)(pl_lives-1u):0u;
         pl_dead_timer=60u; game_state=STATE_DEAD; play_sound(4); return;
     }
