@@ -47,24 +47,29 @@
 #define FB_SCR_TX       0     /* screen tile col where fb starts */
 #define FB_SCR_TY       2     /* screen tile row where fb starts */
 
-/* Border: 1px rectangle on tile col/row boundaries
- * BDR_L = right edge of tile col 0 = pixel 7
- * BDR_R = left edge of tile col 19 = pixel 152
- * BDR_T = bottom edge of fb tile row 0 = pixel 7
- * BDR_B = top edge of fb tile row 16 = pixel 128
- * This means border pixels are at the edge of tiles, interior starts
- * at tile col 1 pixel 0 (x=8) which is cleanly in a non-border tile.
+/* Border: 1px rectangle on an exact 8px lattice.
+ * ALL walkable grid nodes are at (8a+7, 8b+7) - the bottom-right corner
+ * pixel of a tile. Spans are multiples of 8 so 8px steps land exactly
+ * on the border with no clamping (clamping used to shift the player's
+ * grid parity and break every tile-aligned system downstream).
+ * BDR_L = right edge of tile col 0  = pixel 7
+ * BDR_R = right edge of tile col 18 = pixel 151   (span 144 = 18*8)
+ * BDR_T = bottom edge of tile row 0  = pixel 7
+ * BDR_B = bottom edge of tile row 15 = pixel 127  (span 120 = 15*8)
+ * Cells (fillable) are tile cols 1..18, rows 1..15 = 270.
+ * A line at x=8k+7 lives in tile k; tile k's interior belongs to the
+ * region on the line's LEFT/TOP side.
  */
 #define BDR_L           7
-#define BDR_R           152
+#define BDR_R           151
 #define BDR_T           7
-#define BDR_B           128
+#define BDR_B           127
 
-/* Interior (Qix roams, stix drawn) - starts at tile col 1 */
+/* Interior (Qix roams, stix drawn) - strictly inside the border lines */
 #define INT_X1          8
-#define INT_X2          151
+#define INT_X2          150
 #define INT_Y1          8
-#define INT_Y2          127
+#define INT_Y2          126
 
 /* Mirror X coordinate for tile map lookup (matches fb_putpx mirror) */
 #define PX_TO_TX(px)  ((s16)((px)>>3))  /* no tile mirror needed - fb_putpx handles it */
@@ -100,11 +105,27 @@
  * Framebuffer shadow + TILE_RAM access
  * ============================================================ */
 
-static void fb_putpx(s16 px, s16 py, u8 col)
+/* Raw pixel write - no protection. Used by qix_erase to remove its own
+ * bright head pixels (the protected writer refuses black-over-bright,
+ * which was one source of permanent Qix dust). */
+static void fb_putpx_raw(s16 px, s16 py, u8 col)
 {
     u8   tx, ty, lx, ly;
     u16  tid, mask, bits;
     u16 *tr;
+    if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return;
+    tx=(u8)(px>>3); ty=(u8)(py>>3);
+    lx=(u8)(7u-(px&7u));  /* NGPC tiles: pixel 0=leftmost is MSB end */
+    ly=(u8)(py&7u);
+    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
+    mask=(u16)(~(3u<<(lx*2u)));
+    bits=(u16)((u16)(col&3u)<<(lx*2u));
+    tr=TILE_RAM_BASE+tid*8u;
+    tr[ly]=(u16)((tr[ly]&mask)|bits);
+}
+
+static void fb_putpx(s16 px, s16 py, u8 col)
+{
     if(px<0||px>=(s16)FB_W||py<0||py>=(s16)FB_H) return;
     /* Never overwrite permanent bright pixels (border, fill edges, set lines).
      * Qix uses COL_DIM/COL_MID only so its erase won't trigger this. */
@@ -114,14 +135,7 @@ static void fb_putpx(s16 px, s16 py, u8 col)
         u16  cur=(u16)((*(TILE_RAM_BASE+curtid*8u+curly)>>(curtl*2u))&3u);
         if(cur==COL_BRIGHT) return;
     }
-    tx=(u8)(px>>3); ty=(u8)(py>>3);
-    lx=(u8)(7u-(px&7u));  /* NGPC tiles: pixel 0=leftmost is MSB end */
-    ly=(u8)(py&7u);
-    tid=(u16)(FB_TILE_BASE+(u16)ty*FB_COLS+(u16)tx);
-    mask=(u16)(~(3u<<(lx*2u)));
-    bits=(u16)((u16)(col&3u)<<(lx*2u));
-    tr=TILE_RAM_BASE+tid*8u;
-    tr[ly]=(u16)((tr[ly]&mask)|bits);
+    fb_putpx_raw(px,py,col);
 }
 
 static u8 fb_getpx(s16 px, s16 py)
@@ -365,49 +379,40 @@ static u8  qix_npts;
 static s16 qix_vx, qix_vy;
 static u8  qix_skip;
 
+/* Lines actually drawn last frame - erase replays EXACTLY these.
+ * (The old erase recomputed lines from the current velocity, but
+ * bounces and random drift mutate velocity between draw and erase,
+ * so it erased along different lines than it drew = dust.) */
+static s16 qln_x1[3], qln_y1[3], qln_x2[3], qln_y2[3];
+static u8  qln_n;
+
+/* Bresenham for Qix draw/erase: skips pixels inside claimed tiles so the
+ * Qix never scribbles on (or erases from) filled regions. */
+static void qix_line(s16 x0, s16 y0, s16 x1, s16 y1, u8 col)
+{
+    s16 dx,dy,sx,sy,err,e2;
+    dx=(x1>x0)?(s16)(x1-x0):(s16)(x0-x1);
+    dy=(y1>y0)?(s16)(y1-y0):(s16)(y0-y1);
+    sx=(x0<x1)?1:-1; sy=(y0<y1)?1:-1;
+    err=dx-dy;
+    for(;;){
+        if(tmap[PX_TO_TY(y0)][PX_TO_TX(x0)]<2u){
+            if(col==COL_BLACK) fb_putpx_raw(x0,y0,COL_BLACK);
+            else               fb_putpx(x0,y0,col);
+        }
+        if(x0==x1&&y0==y1) break;
+        e2=(s16)(2*err);
+        if(e2>-dy){err=(s16)(err-dy);x0=(s16)(x0+sx);}
+        if(e2< dx){err=(s16)(err+dx);y0=(s16)(y0+sy);}
+    }
+}
+
 static void qix_erase(void)
 {
-    s16 vx, vy, hx, hy;
-    s16 px, py, len, mag;
-    u8  i, npts;
-    npts = qix_npts;
-    if(npts < 2u) return;
-    vx=qix_vx; vy=qix_vy;
-    if(vx==0&&vy==0) vx=1;
-    mag=(s16)(sabs(vx)+sabs(vy));
-    if(mag==0) mag=1;
-    len=8;
-    px=(s16)((-vy)*len/mag);
-    py=(s16)(( vx)*len/mag);
-    if(px==0&&py==0) px=len;
-    for(i=0; i<npts&&i<3u; i++){
-        s16 scale=(i==(u8)(npts-1u))?100:(s16)(60+(i*20));
-        s16 px2=(s16)(px*scale/100), py2=(s16)(py*scale/100);
-        hx=qix_x[npts-1u-i]; hy=qix_y[npts-1u-i];
-        {
-            s16 x1=(s16)(hx-px2), y1=(s16)(hy-py2);
-            s16 x2=(s16)(hx+px2), y2=(s16)(hy+py2);
-            if(x1<(s16)INT_X1)x1=(s16)INT_X1; if(x1>(s16)INT_X2)x1=(s16)INT_X2;
-            if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
-            if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
-            if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
-            /* Only erase pixels not in filled tiles */
-            {
-                s16 ex1=x1,ey1=y1,ex2=x2,ey2=y2;
-                s16 ddx2=(ex2>ex1)?(s16)(ex2-ex1):(s16)(ex1-ex2);
-                s16 ddy2=(ey2>ey1)?(s16)(ey2-ey1):(s16)(ey1-ey2);
-                s16 ssx=(ex1<ex2)?1:-1, ssy=(ey1<ey2)?1:-1, ee=ddx2-ddy2;
-                for(;;){
-                    if(tmap[PX_TO_TY(ey1)][PX_TO_TX(ex1)]<2u)
-                        fb_putpx(ex1,ey1,COL_BLACK);
-                    if(ex1==ex2&&ey1==ey2) break;
-                    {s16 e2e=(s16)(2*ee);
-                    if(e2e>-ddy2){ee=(s16)(ee-ddy2);ex1=(s16)(ex1+ssx);}
-                    if(e2e< ddx2){ee=(s16)(ee+ddx2);ey1=(s16)(ey1+ssy);}}
-                }
-            }
-        }
-    }
+    u8 i;
+    for(i=0;i<qln_n;i++)
+        qix_line(qln_x1[i],qln_y1[i],qln_x2[i],qln_y2[i],COL_BLACK);
+    qln_n=0u;
 }
 
 static void qix_draw(void)
@@ -417,6 +422,7 @@ static void qix_draw(void)
     s16 px, py, len;
     u8  i, npts;
     npts = qix_npts;
+    qln_n = 0u;
     if(npts < 2u) return;
 
     /* Use actual velocity direction */
@@ -448,7 +454,11 @@ static void qix_draw(void)
                 if(y1<(s16)INT_Y1)y1=(s16)INT_Y1; if(y1>(s16)INT_Y2)y1=(s16)INT_Y2;
                 if(x2<(s16)INT_X1)x2=(s16)INT_X1; if(x2>(s16)INT_X2)x2=(s16)INT_X2;
                 if(y2<(s16)INT_Y1)y2=(s16)INT_Y1; if(y2>(s16)INT_Y2)y2=(s16)INT_Y2;
-                fb_line(x1,y1,x2,y2,col);
+                qix_line(x1,y1,x2,y2,col);
+                /* Record exactly what was drawn so erase can replay it */
+                qln_x1[qln_n]=x1; qln_y1[qln_n]=y1;
+                qln_x2[qln_n]=x2; qln_y2[qln_n]=y2;
+                qln_n++;
             }
         }
     }
@@ -533,9 +543,14 @@ static u16 frame_count;
 static u8  snd_mode;
 static u16 snd_tick;
 
-/* Tile-level flood fill */
-#define FSTK 256
-static s16 fstk_tx[FSTK], fstk_ty[FSTK];
+/* Tile-level flood fill.
+ * fstk is a QUEUE (head/top never wrap), so it must hold every tile the
+ * BFS can ever push. The old FSTK=256 silently dropped tiles on large
+ * regions (up to 270 open cells) - region_has_qix could then miss the
+ * Qix and fill the wrong side, and flood_fill left unfilled holes.
+ * 340 = FB_ROWS*FB_COLS covers the worst case; u8 coords halve the RAM. */
+#define FSTK 340
+static u8  fstk_tx[FSTK], fstk_ty[FSTK];
 static u8  fill_vis[FB_ROWS][FB_COLS];
 
 /* ============================================================
@@ -549,15 +564,18 @@ static void init_palettes(void)
     /* SCR_1 pal 0: fb line drawing: black, dim, bright, mid */
     SetPalette(SCR_1_PLANE,0, NGPC_RGB(0,0,0),NGPC_RGB(7,7,7),NGPC_RGB(15,15,15),NGPC_RGB(0,10,15));
 
-    /* SCR_1 pals 1-8: fill colours */
-    SetPalette(SCR_1_PLANE,1, NGPC_RGB(0,0,0),NGPC_RGB(10,0,10),NGPC_RGB(14,0,14),NGPC_RGB(15,8,15));
-    SetPalette(SCR_1_PLANE,2, NGPC_RGB(0,0,0),NGPC_RGB(13,7,0), NGPC_RGB(15,11,0),NGPC_RGB(15,15,5));
-    SetPalette(SCR_1_PLANE,3, NGPC_RGB(0,0,0),NGPC_RGB(0,8,9),  NGPC_RGB(0,13,12),NGPC_RGB(7,15,15));
-    SetPalette(SCR_1_PLANE,4, NGPC_RGB(0,0,0),NGPC_RGB(4,12,0), NGPC_RGB(8,15,0), NGPC_RGB(13,15,7));
-    SetPalette(SCR_1_PLANE,5, NGPC_RGB(0,0,0),NGPC_RGB(0,4,13), NGPC_RGB(2,9,15), NGPC_RGB(9,14,15));
-    SetPalette(SCR_1_PLANE,6, NGPC_RGB(0,0,0),NGPC_RGB(13,2,5), NGPC_RGB(15,5,9), NGPC_RGB(15,11,14));
-    SetPalette(SCR_1_PLANE,7, NGPC_RGB(0,0,0),NGPC_RGB(11,9,0), NGPC_RGB(15,13,0),NGPC_RGB(15,15,7));
-    SetPalette(SCR_1_PLANE,8, NGPC_RGB(0,0,0),NGPC_RGB(7,3,14), NGPC_RGB(11,6,15),NGPC_RGB(14,11,15));
+    /* SCR_1 pals 1-8: fill colours.
+     * Layout: index 1 = fill body, index 2 = WHITE (so border and set
+     * lines drawn as COL_BRIGHT stay white when they cross filled tiles),
+     * index 3 = light accent. flood_fill paints tile bodies with index 1. */
+    SetPalette(SCR_1_PLANE,1, NGPC_RGB(0,0,0),NGPC_RGB(14,0,14),NGPC_RGB(15,15,15),NGPC_RGB(15,8,15));
+    SetPalette(SCR_1_PLANE,2, NGPC_RGB(0,0,0),NGPC_RGB(15,11,0),NGPC_RGB(15,15,15),NGPC_RGB(15,15,5));
+    SetPalette(SCR_1_PLANE,3, NGPC_RGB(0,0,0),NGPC_RGB(0,13,12),NGPC_RGB(15,15,15),NGPC_RGB(7,15,15));
+    SetPalette(SCR_1_PLANE,4, NGPC_RGB(0,0,0),NGPC_RGB(8,15,0), NGPC_RGB(15,15,15),NGPC_RGB(13,15,7));
+    SetPalette(SCR_1_PLANE,5, NGPC_RGB(0,0,0),NGPC_RGB(2,9,15), NGPC_RGB(15,15,15),NGPC_RGB(9,14,15));
+    SetPalette(SCR_1_PLANE,6, NGPC_RGB(0,0,0),NGPC_RGB(15,5,9), NGPC_RGB(15,15,15),NGPC_RGB(15,11,14));
+    SetPalette(SCR_1_PLANE,7, NGPC_RGB(0,0,0),NGPC_RGB(15,13,0),NGPC_RGB(15,15,15),NGPC_RGB(15,15,7));
+    SetPalette(SCR_1_PLANE,8, NGPC_RGB(0,0,0),NGPC_RGB(11,6,15),NGPC_RGB(15,15,15),NGPC_RGB(14,11,15));
 
     /* SCR_2 pal 0: HUD text white */
     SetPalette(SCR_2_PLANE,0, NGPC_RGB(0,0,0),NGPC_RGB(15,15,15),NGPC_RGB(12,12,0),NGPC_RGB(0,12,15));
@@ -668,6 +686,8 @@ static void start_stix(void)
     stix_x[0]=pl_px; stix_y[0]=pl_py; stix_len=1u;
 }
 
+static void cancel_stix_erase_line(s16 x0, s16 y0, s16 x1, s16 y1);
+
 static void cancel_stix(void)
 {
     u16 i;
@@ -755,10 +775,10 @@ static u8 region_has_qix(s16 stx, s16 sty)
     static const s16 dx[4]={1,-1,0,0}, dy[4]={0,0,1,-1};
     for(fi=0;fi<FB_ROWS;fi++) for(fj=0;fj<FB_COLS;fj++) fill_vis[fi][fj]=0u;
     if(tmap_safe(stx,sty)) return 0u;
-    fstk_tx[top]=stx; fstk_ty[top]=sty; top++;
+    fstk_tx[top]=(u8)stx; fstk_ty[top]=(u8)sty; top++;
     fill_vis[sty][stx]=1u;
     while(head<top){
-        s16 cx=fstk_tx[head], cy=fstk_ty[head]; head++;
+        s16 cx=(s16)fstk_tx[head], cy=(s16)fstk_ty[head]; head++;
         /* Tile-level Qix check */
         {u8 qi; for(qi=0;qi<qix_npts;qi++)
             if(PX_TO_TX(qix_x[qi])==cx&&PX_TO_TY(qix_y[qi])==cy) return 1u;}
@@ -767,7 +787,7 @@ static u8 region_has_qix(s16 stx, s16 sty)
             if(nx<0||nx>=(s16)FB_COLS||ny<0||ny>=(s16)FB_ROWS) continue;
             if(fill_vis[ny][nx]) continue;
             if(tmap_safe(nx,ny)) continue;
-            if(top<(u16)FSTK){fstk_tx[top]=nx;fstk_ty[top]=ny;
+            if(top<(u16)FSTK){fstk_tx[top]=(u8)nx;fstk_ty[top]=(u8)ny;
                 fill_vis[ny][nx]=1u;top++;}
         }}
     }
@@ -777,19 +797,20 @@ static u8 region_has_qix(s16 stx, s16 sty)
 static void flood_fill(s16 stx, s16 sty, u8 cidx)
 {
     u16 top=0u, head=0u;
-    u8  pal=(u8)(1u+(cidx&1u));
+    u8  pal=(u8)(1u+(cidx&7u));
     u8  fi, fj;
     static const s16 dx[4]={1,-1,0,0}, dy[4]={0,0,1,-1};
     /* Use fill_vis to prevent duplicate pushes */
     for(fi=0;fi<FB_ROWS;fi++) for(fj=0;fj<FB_COLS;fj++) fill_vis[fi][fj]=0u;
     if(tmap_safe(stx,sty)) return;
-    fstk_tx[top]=stx; fstk_ty[top]=sty; top++;
+    fstk_tx[top]=(u8)stx; fstk_ty[top]=(u8)sty; top++;
     fill_vis[sty][stx]=1u;
     while(head<top){
-        s16 cx=fstk_tx[head], cy=fstk_ty[head]; head++;
+        s16 cx=(s16)fstk_tx[head], cy=(s16)fstk_ty[head]; head++;
         if(tmap_safe(cx,cy)) continue;
         tmap[cy][cx]=(u8)(2u+cidx);
-        fb_fill_tile((u8)cx,(u8)cy,2u);
+        fb_fill_tile((u8)cx,(u8)cy,1u); /* body = index 1; index 2 stays WHITE
+                                           in every fill palette for lines */
         fb_set_fill_pal((u8)cx,(u8)cy,pal);
         claimed_tiles++;
         {u8 d; for(d=0;d<4u;d++){
@@ -798,7 +819,7 @@ static void flood_fill(s16 stx, s16 sty, u8 cidx)
             if(tmap_safe(nx,ny)) continue;
             if(fill_vis[ny][nx]) continue;
             fill_vis[ny][nx]=1u;
-            if(top<(u16)FSTK){fstk_tx[top]=nx;fstk_ty[top]=ny;top++;}
+            if(top<(u16)FSTK){fstk_tx[top]=(u8)nx;fstk_ty[top]=(u8)ny;top++;}
         }}
     }
 }
@@ -808,24 +829,44 @@ static void do_fill(u8 slow)
 {
     u16 i,before,filled;
     u32 pts;
-    u8  d,found=0u;
+    u8  d,found;
+    u8  cidx;
+    s16 land_tx, land_ty;
 
-    /* Mark stix tiles as boundary in tmap and count them */
+    found=0u;
+    cidx=(u8)(fill_color&7u);
+    land_tx=PX_TO_TX(pl_px); land_ty=PX_TO_TY(pl_py);
+
+    /* Erase the Qix trail FIRST, while tmap still shows the old state.
+     * If we marked the stix tiles first, the erase guard (skip claimed
+     * tiles) would skip Qix pixels sitting on the new boundary tiles,
+     * leaving permanent debris on unpainted line tiles. */
+    qix_erase();
+
+    /* Mark stix tiles as boundary in tmap and count them as claimed.
+     * ALSO seal the LANDING tile and the START tile: their nodes sit on
+     * walkable lines whose pixels can live inside open cells (the right
+     * and bottom border lines run along the last pixel of cell tiles).
+     * Without sealing them, the two regions stay 4-connected through the
+     * end tiles - the flood sees one region containing the Qix and the
+     * fill silently never happens. */
     for(i=0;i<stix_len;i++){
         s16 tx=PX_TO_TX(stix_x[i]), ty=PX_TO_TY(stix_y[i]);
         if(!tmap_safe(tx,ty)){
-            tmap[ty][tx]=(u8)(2u+fill_color);
+            tmap[ty][tx]=(u8)(2u+cidx);
             claimed_tiles++;
         }
     }
+    if(!tmap_safe(land_tx,land_ty)){
+        tmap[land_ty][land_tx]=(u8)(2u+cidx);
+        claimed_tiles++;
+    }
 
-    /* Seed flood fill from tile neighbours of stix midpoint then endpoints */
-    /* Seed: find two candidates on opposite sides of the stix midpoint.
-     * Only 2 calls to region_has_qix maximum. */
+    /* Seed flood fill from tile neighbours of stix tiles.
+     * The Qix lives in exactly one region; fill the first Qix-free one. */
     {
         static const s16 ddx[4]={1,-1,0,0}, ddy[4]={0,0,1,-1};
         u16 si;
-        /* Try tile neighbours of all stix tiles */
         for(si=0;si<stix_len&&!found;si++){
             s16 tx=PX_TO_TX(stix_x[si]), ty=PX_TO_TY(stix_y[si]);
             for(d=0;d<4u&&!found;d++){
@@ -834,11 +875,10 @@ static void do_fill(u8 slow)
                 if(tmap_safe(sx2,sy2)) continue;
                 if(!region_has_qix(sx2,sy2)){
                     before=claimed_tiles;
-                    flood_fill(sx2,sy2,fill_color);
+                    flood_fill(sx2,sy2,cidx);
                     filled=(u16)(claimed_tiles-before);
                     pts=(u32)filled*(slow?2u:1u)*(u32)(level+1u);
                     pl_score+=pts;
-                    fill_color=(u8)(fill_color==0u?1u:0u);
                     play_sound(3);
                     found=1u;
                 }
@@ -846,10 +886,46 @@ static void do_fill(u8 slow)
         }
     }
 
+    /* Paint the stix/end tiles that belong to the side just filled.
+     * A line runs along the BOTTOM/RIGHT edge of the tile that carries
+     * it, so that tile's own pixels are part of the region to the line's
+     * LEFT/TOP. If that region was filled, paint the tile too (otherwise
+     * a 7px black strip is left between the fill and the line). If the
+     * OTHER side was filled, leave the tile black - the fill starts in
+     * the next tile, flush against the line.
+     * fill_vis[][] still holds exactly the tiles flood_fill painted. */
+    if(found){
+        u8 pal=(u8)(1u+(cidx&7u));
+        for(i=0;i<=stix_len;i++){
+            s16 tx,ty;
+            u8  adj;
+            if(i<stix_len){ tx=PX_TO_TX(stix_x[i]); ty=PX_TO_TY(stix_y[i]); }
+            else          { tx=land_tx; ty=land_ty; }
+            if(tx<1||ty<1) continue;
+            adj=0u;
+            if(fill_vis[ty][tx-1])    adj=1u;  /* region on the left  */
+            if(fill_vis[ty-1][tx])    adj=1u;  /* region above        */
+            if(fill_vis[ty-1][tx-1])  adj=1u;  /* diagonal: inner corners */
+            if(adj && tmap[ty][tx]==(u8)(2u+cidx)){
+                fb_fill_tile((u8)tx,(u8)ty,1u);
+                fb_set_fill_pal((u8)tx,(u8)ty,pal);
+            }
+        }
+        fill_color=(u8)((cidx+1u)&7u);
+    }
+
+    /* Redraw the whole path bright as a permanent set line - on top of
+     * any tiles just painted (index 2 is white in all fill palettes) and
+     * converting fast-draw COL_MID pixels to permanent COL_BRIGHT.
+     * Includes the closing segment to the landing node, which was never
+     * in the stix array and previously never drawn at all. */
+    for(i=1u;i<stix_len;i++)
+        fb_line(stix_x[i-1],stix_y[i-1],stix_x[i],stix_y[i],COL_BRIGHT);
+    if(stix_len>0u)
+        fb_line(stix_x[stix_len-1],stix_y[stix_len-1],pl_px,pl_py,COL_BRIGHT);
+
     stix_clear_tmap();
     stix_len=0u; pl_drawing=0u;
-    /* Erase Qix trail before resetting to prevent debris */
-    qix_erase();
     draw_border();
     qix_npts=1u;
     /* After fill: if player is no longer on a walkable edge, snap to border */
@@ -962,8 +1038,9 @@ static void init_level(void)
     fb_place_tiles();
     draw_border();
 
-    /* Player: left border, mid height */
-    pl_px=(s16)BDR_L; pl_py=(s16)(FB_H/2);
+    /* Player: left border, mid height - MUST be on the 8px node grid
+     * (all nodes are at 8k+7), or every subsequent position drifts */
+    pl_px=(s16)BDR_L; pl_py=(s16)71;
     pl_drawing=0u; pl_frame=0u; pl_anim=0u;
     pl_dead_timer=0u; pl_gate=0u;
 
@@ -974,7 +1051,7 @@ static void init_level(void)
     if(rnd()&1u)qvx=(s16)(-qvx); if(rnd()&1u)qvy=(s16)(-qvy);
     qix_vx=qvx; qix_vy=qvy;
 
-    fill_color=(u8)((level&3u)*2u); /* 2 colours per level, unique per level pair */
+    fill_color=(u8)(level&7u); /* rotate through all 8 fill palettes */
     spawn_chasers();
     draw_hud();
     play_sound(1);
@@ -1044,7 +1121,7 @@ static void update_dead(void)
             /* Redraw open tiles black, keep fills */
             {u8 tx2,ty2; for(ty2=0;ty2<FB_ROWS;ty2++) for(tx2=0;tx2<FB_COLS;tx2++) if(!tmap[ty2][tx2]) fb_clear_tile(tx2,ty2);}
             draw_border(); qix_draw();
-            pl_px=(s16)BDR_L; pl_py=(s16)(FB_H/2);
+            pl_px=(s16)BDR_L; pl_py=(s16)71; /* on the 8k+7 node grid */
             pl_drawing=0u; stix_len=0u;
             game_state=STATE_LEVEL_IN; state_timer=50u; play_sound(1);
         }
