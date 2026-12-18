@@ -26,10 +26,6 @@
 #include "tiles.h"
 
 #define NGPC_RGB(r,g,b) ((u16)((r)|((g)<<4)|((b)<<8)))
-#define REG_SND_FREQ1   (*(u16*)0x8070)
-#define REG_SND_CTRL1   (*(u8* )0x8074)
-#define REG_SND_FREQ2   (*(u16*)0x8078)
-#define REG_SND_CTRL2   (*(u8* )0x807C)
 #define TILE_RAM_BASE   ((u16*)0xA000)
 
 /* ---- framebuffer -------------------------------------------------------- */
@@ -80,7 +76,11 @@ static u16 state_timer, frame_count;
 static u8  level, pl_lives;
 static u32 pl_score;
 static u16 claimed;
-static u16 lfsr_st = 0xACE1u;
+/* No '= 0xACE1' here: the startup never copies initialised data into RAM,
+   so it would start at 0 on hardware, and a zero LFSR stays zero (the Qix
+   then always picks the same way and parks in a corner).  Seeded in main()
+   and re-mixed with the frame count when a game starts. */
+static u16 lfsr_st;
 
 static u16 rnd(void) {
     u16 b;
@@ -261,22 +261,35 @@ static void draw_hud(void) {
 }
 
 /* ======================================================================
- * Sound (the original's)
+ * Sound: the library's Z80 driver, like La Catrina (the original wrote to
+ * 0x8070-0x807C, which are not sound registers, so it was always silent).
+ * Table const (it lives in ROM; a non-const table would be all zeros),
+ * channels 1 and 2, and at most one PlaySound a frame (one mailbox).
  * ==================================================================== */
-static u8  snd_mode;
+static const SOUNDEFFECT qsnd[4] = {
+ /*        Ch Len Rpt  Tone   Step  TSpd OWB  TLo    THi   Vol VS VSpd OWB VLo VHi */
+ /*1 START */ { 1,40, 0, 0x0120,0x0010,2,1, 0x0120,0x01A0, 14,1,2,0,0,15 },
+ /*2 DRAW  */ { 2, 4, 0, 0x0060,0x0004,1,1, 0x0060,0x0070, 10,3,1,0,0,15 },
+ /*3 CLEAR */ { 1,40, 0, 0x0100,0x0010,2,1, 0x0100,0x0150, 15,1,2,0,0,15 },
+ /*4 DEATH */ { 1,48, 0, 0x0200,0x0010,2,0, 0x0200,0x0380, 15,1,3,0,0,15 }
+};
+static u8  snd_mode, snd_req;
 static u16 snd_tick;
+static void sound_init(void) {
+    InstallSoundDriver();
+    InstallSounds(qsnd, 4);
+    snd_mode = 0u; snd_req = 0u; snd_tick = 0u;
+}
+/* 0 = stop (effects die away on their own), 1..4 = the effects above;
+   2 (drawing) repeats every 8 frames while held */
 static void play_sound(u8 m) {
     snd_mode = m; snd_tick = 0u;
-    if (m == 0u) { REG_SND_CTRL1 = 0; REG_SND_CTRL2 = 0; }
+    if (m) snd_req = m;
 }
 static void update_sound(void) {
-    static const u16 fan[8] = {0x120u, 0x160u, 0x1A0u, 0x1E0u, 0x220u, 0x2A0u, 0x320u, 0x3A0u};
-    u16 st, ba, fr;
     snd_tick++;
-    if (snd_mode == 1u) { st = (u16)(snd_tick >> 3); if (st < 8u) { REG_SND_FREQ1 = fan[st]; REG_SND_CTRL1 = 0x83u; } else { REG_SND_CTRL1 = 0; snd_mode = 0u; } }
-    else if (snd_mode == 2u) { REG_SND_FREQ1 = (u16)(0x060u + (snd_tick & 0x0Fu)); REG_SND_CTRL1 = 0x81u; }
-    else if (snd_mode == 3u) { ba = (u16)(0x100u + (snd_tick << 2)); if (snd_tick < 40u) { REG_SND_FREQ1 = ba; REG_SND_FREQ2 = (u16)(ba + 0x50u); REG_SND_CTRL1 = 0x83u; REG_SND_CTRL2 = 0x82u; } else { REG_SND_CTRL1 = 0; REG_SND_CTRL2 = 0; snd_mode = 0u; } }
-    else if (snd_mode == 4u) { if (snd_tick < 50u) { fr = (u16)(0x380u - (snd_tick << 2)); REG_SND_FREQ1 = fr; REG_SND_CTRL1 = 0x83u; } else { REG_SND_CTRL1 = 0; snd_mode = 0u; } }
+    if (snd_mode == 2u && (snd_tick & 7u) == 0u) snd_req = 2u;
+    if (snd_req) { PlaySound(snd_req); snd_req = 0u; }
 }
 
 /* ======================================================================
@@ -641,6 +654,9 @@ static void hud_clear(void) {
 }
 
 static void init_level(void) {
+    /* a new game: mix the player's timing into the random seed */
+    if (level == 1u) lfsr_st = (u16)(lfsr_st ^ frame_count ^ (u16)(frame_count << 7));
+    if (lfsr_st == 0u) lfsr_st = 0xACE1u;
     install_spark_tiles();
     screen_blank();
     hud_clear();
@@ -859,14 +875,16 @@ void main(void) {
     install_spark_tiles();
     { u8 r; u16 *t0; t0 = TILE_RAM_BASE; for (r = 0; r < 8u; r++) t0[r] = 0u; }   /* tile 0 blank */
     init_palettes();
-    REG_SND_CTRL1 = 0u; REG_SND_CTRL2 = 0u; snd_mode = 0u;
+    sound_init();                 /* after the graphics setup, like La Catrina */
+    lfsr_st = 0xACE1u;
     level = 1u; pl_lives = PLAYER_LIVES; pl_score = 0u; frame_count = 0u;
     game_state = STATE_TITLE;
     draw_title();
     ENABLE_INTERRUPTS;
     for (;;) {
-    /*    WaitVblank();*/
-	{ u8 vb; vb= VBCounter; while (VBCounter == vb) ; }
+        /* one update a frame: WaitVblank() returns at once if we're still
+           inside the blank, so a light frame would run 2-3 times */
+        { u8 vb; vb = VBCounter; while (VBCounter == vb) ; }
         frame_count++;
         switch (game_state) {
             case STATE_TITLE:    update_title();    break;
