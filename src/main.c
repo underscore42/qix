@@ -478,6 +478,42 @@ static void mark_from(s16 px, s16 py) {
     if (gat(i, j) == N_OPEN) flood_mark(i, j);
 }
 
+/* how many of a node's 4 neighbours the Qix can reach */
+static u8 mark_deg(s16 i, s16 j) {
+    u8 n;
+    n = 0;
+    if (g[j][i - 1] == N_MARK) n++;
+    if (g[j][i + 1] == N_MARK) n++;
+    if (g[j - 1][i] == N_MARK) n++;
+    if (g[j + 1][i] == N_MARK) n++;
+    return n;
+}
+
+/* A 1-node-wide dead end off the Qix's side (a panhandle between your new
+   line and an old one) floods as "reachable", but the Qix can't fit in it,
+   so it was left as an unfilled sliver. Peel such dead ends back from their
+   tips (a node with at most one reachable neighbour) and they get filled
+   with the rest. Corridors open at both ends keep two neighbours and stay. */
+static void prune_slivers(void) {
+    s16 i, j, x, y;
+    do {
+        fs_n = 0; fs_over = 0;
+        for (j = (s16)(BT + 1); j < BB; j++)
+            for (i = (s16)(BL + 1); i < BR; i++)
+                if (g[j][i] == N_MARK && mark_deg(i, j) <= 1) fpush(i, j);
+        while (fs_n) {
+            fs_n--;
+            x = fs_x[fs_n]; y = fs_y[fs_n];
+            if (g[y][x] != N_MARK || mark_deg(x, y) > 1) continue;
+            g[y][x] = N_OPEN;                     /* not the Qix's after all: fill it */
+            if (g[y][x - 1] == N_MARK) fpush((s16)(x - 1), y);
+            if (g[y][x + 1] == N_MARK) fpush((s16)(x + 1), y);
+            if (g[y - 1][x] == N_MARK) fpush(x, (s16)(y - 1));
+            if (g[y + 1][x] == N_MARK) fpush(x, (s16)(y + 1));
+        }
+    } while (fs_over);
+}
+
 static void close_stix(void) {
     s16 i, j;
     u16 k, got;
@@ -499,6 +535,7 @@ static void close_stix(void) {
                 }
         if (!again) break;
     }
+    prune_slivers();
     /* the rest is yours */
     fill = N_FAST;
     if (st_slow) fill = N_SLOW;
