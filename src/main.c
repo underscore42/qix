@@ -75,6 +75,7 @@ static u8  game_state, prev_state;
 static u16 state_timer, frame_count;
 static u8  level, pl_lives;
 static u32 pl_score;
+static u32 hi_score;                 /* best this session (RAM only: lost at power-off) */
 static u16 claimed;
 /* No '= 0xACE1' here: the startup never copies initialised data into RAM,
    so it would start at 0 on hardware, and a zero LFSR stays zero (the Qix
@@ -829,6 +830,11 @@ static void draw_title(void) {
     hud_clear();
     PrintString(SCR_2_PLANE, 0, 8, 0, "QIX");
     PrintString(SCR_2_PLANE, 0, 0, 1, "STUDIO SO NOT KANSAI");
+    if (hi_score) {
+        PrintString(SCR_2_PLANE, 0, 12, 0, "HI");
+        if (hi_score > 65535UL) PrintNumber(SCR_2_PLANE, 0, 15, 0, 65535u, 5);
+        else PrintNumber(SCR_2_PLANE, 0, 15, 0, (u16)hi_score, 5);
+    }
 }
 
 static void update_title(void) {
@@ -864,7 +870,13 @@ static void update_dead(void) {
     else UnsetSprite(0);
     if (pl_dead_timer) pl_dead_timer--;
     else {
-        if (pl_lives == 0u) { game_state = STATE_GAMEOVER; state_timer = 200u; }
+        if (pl_lives == 0u) {
+            game_state = STATE_GAMEOVER; state_timer = 200u;
+            if (pl_score > hi_score) {
+                hi_score = pl_score;
+                PrintString(SCR_2_PLANE, 0, 4, 11, "NEW HI SCORE");
+            }
+        }
         else {
             while (n_dirty) render_some(RENDER_PER_FRAME);     /* only the cleared line */
             qix_redraw();
@@ -894,6 +906,7 @@ static void update_gameover(void) {
     if (frame_count & 0x10u) PrintString(SCR_2_PLANE, 0, 5, 9, "GAME OVER");
     else PrintString(SCR_2_PLANE, 0, 5, 9, "         ");
     if (state_timer == 0u || (state_timer < 150u && (joy & (J_A | J_B)))) {
+        PrintString(SCR_2_PLANE, 0, 4, 11, "            ");
         game_state = STATE_TITLE;
         draw_title();
     }
@@ -914,7 +927,7 @@ void main(void) {
     init_palettes();
     sound_init();                 /* after the graphics setup, like La Catrina */
     lfsr_st = 0xACE1u;
-    level = 1u; pl_lives = PLAYER_LIVES; pl_score = 0u; frame_count = 0u;
+    level = 1u; pl_lives = PLAYER_LIVES; pl_score = 0u; frame_count = 0u; hi_score = 0u;
     game_state = STATE_TITLE;
     draw_title();
     ENABLE_INTERRUPTS;
