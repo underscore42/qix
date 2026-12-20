@@ -1,83 +1,63 @@
 # QIX
 
-NGPC homebrew, qix it's the '80s.
+A QIX-style area-claiming game for the Neo Geo Pocket Color.
+Studio So Not Kansai.
 
-## Controls (Mednafen)
+| | |
+|---|---|
+| ![title](screenshots/title.png) | ![drawing](screenshots/drawing.png) |
+| Title | Drawing a line out from the border |
+| ![claimed](screenshots/claimed.png) | ![qix](screenshots/qix-roaming.png) |
+| 35% claimed | The Qix keeps to its side |
 
-| Key   | NGPC   | Action        |
-|-------|--------|---------------|
-| W     | Up     | Move up       |
-| S     | Down   | Move down     |
-| A     | Left   | Move left     |
-| D     | Right  | Move right    |
-| Z     | A      | Hold + direction: draw FAST (blue) / Start |
-| X     | B      | Hold + direction: draw SLOW (red, double points) |
-| Enter | Option | Pause         |
+Screenshots are from the PC simulator, at the NGPC's real 160×152, doubled.
 
-## How it works (v2 core)
+## How to play
 
-- **Backing store:** `g[68][80]`, one byte per node. A node is a 2x2 pixel block, so lines are 1 px wide and can sit on any even pixel.
-- **Gameplay runs on the grid:** walking, drawing, closing, filling, the % and the Qix bounce.
-- **The screen is rendered from the grid:** the 340 framebuffer tiles are drawn a batch per frame (8 tiles), so fills sweep in.
-- **Fill:** a scanline flood from the Qix marks everything it can reach. Every other open node is enclosed and gets filled, so any number of pockets fill at once, with no "which side" guess.
-- **Qix:** a bundle of 10 lines. Its ends bounce off anything that isn't open. If it touches your stix, or comes within 2 px of you while you're drawing, you're dead.
-- **Sparx:** follow the open lines, one left-handed and one right-handed. There are 2 on levels 1-2, 3 up to level 5, then 4.
-- **Fuse:** stop while drawing and after 0.4 s a spark burns along your line toward you.
-- **Dead lines:** a line with no open ground beside it can no longer be walked, the same as the arcade.
+Claim 75% of the field to clear the level. Draw lines out from the border;
+when a line closes, every part of the field the Qix can't reach is yours.
+Don't let the Qix touch a line you're drawing, keep away from the Sparx
+running along the edges, and don't stop half way: the fuse burns along your
+line toward you.
 
-The old tile-grid version is in `notes/main_v1_tilegrid.c.txt`.
+| Button | |
+|---|---|
+| D-pad | Move along the lines |
+| A + direction | Draw FAST (blue) |
+| B + direction | Draw SLOW (red, double points) |
+| Option | Pause |
+
+More Sparx join from level 3 and level 6. Your best score this session
+shows on the title screen (it isn't saved when the power goes off).
+
+## How it works
+
+- **The field** is a grid of 80×68 nodes, each a 2×2 pixel block, so lines
+  are one pixel wide and sit on any even pixel. Walking, drawing, filling,
+  the percentage and the Qix's bouncing all work on that grid; the screen is
+  rendered from it, a few tiles a frame, so a fill sweeps in.
+- **Closing a line:** a scanline flood marks everything the Qix can reach;
+  everything else is filled, so any number of pockets fill at once. Narrow
+  one-node dead ends the Qix could never fit into are filled too.
+- **Sound:** the framework's sound driver, channels 1 and 2, one effect a
+  frame.
 
 ## Building
 
-### Prerequisites
-- Linux (tested on Linux Mint)
-- Wine 5.0+
-- TLCS-900H toolchain (cc900, tulink, tuconv, s242ngp)
-- ameliandev ngpc-project-template (library.c/h, ngpc.h, system.lib)
-- Mednafen 1.22+
+Needs the Toshiba TLCS-900H toolchain (cc900, tulink, tuconv, s242ngp) under
+Wine, and `system.lib` from an NGPC SDK, in `../ngpcbins` (not included).
+The framework in `common/` is the ameliandev ngpc-project-template.
 
-### Setup
-```bash
-cd ~/projects/ngpc/devkit/
-# Copy framework from template or existing project:
-cp baseline/common/* qix/common/
-cp baseline/lib/system.lib qix/lib/
-```
-
-### Build & Run
 ```bash
 cd qix
-make clean && make && make run
+make clean && make        # bin/qix.ngp
 ```
 
-## Project Structure
-```
-qix/
-├── Makefile
-├── toolchain.mk        # Relative toolchain paths
-├── src/
-│   ├── main.c          # Complete game (single-file C89)
-│   ├── tiles.h         # Auto-generated tile data
-├── common/             # ameliandev framework (copy in)
-│   ├── ngpc.h
-│   ├── library.c/h
-│   └── library.inc
-│   └── carthdr.h       # ROM header
-├── lib/
-│   └── system.lib      # NGPC system library (copy in)
-├── lcf/
-│   └── qix.lcf       # Linker command file
-├── tools/
-│   └── build_assets.py  # Sprite/tile data generator
-├── assets/             # Source artwork
-├── build/              # Intermediate files
-└── bin/                # Output ROM
-```
+Tested in Mednafen.
 
 ## Credits
-- Game design & code: Steven aka gandalf and/or underscore42
-- Sprite art: Hand-drawn pixel art inspired by R-Type (Irem, 1987)
+
+- Game design and code: Steven (underscore42), Studio So Not Kansai
 - Framework: ameliandev ngpc-project-template
 - Toolchain: Toshiba TLCS-900H
-- Sound driver: Dark Fader / Thor
 - Emulation: Mednafen
